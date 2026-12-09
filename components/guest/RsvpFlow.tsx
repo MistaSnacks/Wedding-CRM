@@ -49,6 +49,25 @@ function hydrate(
     ),
   }));
 }
+function formatEventStart(iso: string, locale: string, timeZone: string): string {
+  const date = new Date(iso);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+  }).formatToParts(date);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0") % 24;
+  const minute = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
+  // Midnight in the venue timezone means "date set, time still TBD" (see when.ts).
+  const isMidnight = hour === 0 && minute === 0;
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: "long",
+    ...(isMidnight ? {} : { timeStyle: "short" }),
+    timeZone,
+  }).format(date);
+}
+
 export function RsvpFlow(props: {
   token: string;
   locale: string;
@@ -256,11 +275,7 @@ export function RsvpFlow(props: {
             {e.starts_at && (
               // Node and browsers join a Spanish date and time differently.
               <p suppressHydrationWarning>
-                {new Intl.DateTimeFormat(locale, {
-                  dateStyle: "long",
-                  timeStyle: "short",
-                  timeZone: props.timeZone,
-                }).format(new Date(e.starts_at))}
+                {formatEventStart(e.starts_at, locale, props.timeZone)}
               </p>
             )}
             {e.venue_name && <p>{e.venue_name}</p>}
