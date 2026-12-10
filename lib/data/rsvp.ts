@@ -118,7 +118,20 @@ export async function submit(
     p_household_id: householdId,
     p_payload: payload,
   });
-  if (error) throw new Error(error.message);
+  if (error) {
+    const knownRpcErrors = new Set([
+      "not_found",
+      "deadline_passed",
+      "empty_name",
+      "no_plus_one_slot",
+      "over_party_size",
+      "unknown_guest",
+      "invalid_meal",
+      "incomplete_rsvp",
+    ]);
+    if (knownRpcErrors.has(error.message)) throw new RsvpValidationError(error.message);
+    throw new Error(error.message);
+  }
 
   invalidateCache(`metrics:${scope.weddingId}`);
   return data as { status: string };

@@ -68,6 +68,10 @@
       "rate_limited": "Demasiados intentos — espera un minuto e inténtalo de nuevo.",
       "deadline_passed": "La fecha límite ha pasado. Contacta directamente a Juliet & Juan.",
       "not_found": "No encontramos tu invitación. Usa el enlace de tu correo.",
+      "incomplete_events": "Por favor responde por cada invitado y cada evento antes de continuar.",
+      "incomplete_meals": "Por favor elige un platillo para cada invitado que asista a la Recepción.",
+      "incomplete_rsvp": "Por favor asegúrate de responder cada evento y elegir un platillo para la Recepción.",
+      "invalid_meal": "Una de las opciones de platillo ya no está disponible — por favor elige de nuevo.",
       "unknown": "Algo salió mal. Inténtalo de nuevo."
     }
   },

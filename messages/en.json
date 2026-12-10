@@ -68,6 +68,10 @@
       "rate_limited": "Too many attempts — please wait a minute and try again.",
       "deadline_passed": "The RSVP deadline has passed. Please contact Juliet & Juan directly.",
       "not_found": "We couldn't find your invitation. Please use the link from your email.",
+      "incomplete_events": "Please respond for every guest and every event before continuing.",
+      "incomplete_meals": "Please choose a meal for each guest attending the Reception.",
+      "incomplete_rsvp": "Please make sure every guest has responded to each event and chosen a meal for the Reception.",
+      "invalid_meal": "One of the meal choices isn't available anymore — please select again.",
       "unknown": "Something went wrong. Please try again."
     }
   },

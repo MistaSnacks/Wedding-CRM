@@ -68,6 +68,10 @@
       "rate_limited": "Quá nhiều lần thử — vui lòng đợi một phút rồi thử lại.",
       "deadline_passed": "Đã qua hạn phản hồi. Vui lòng liên hệ trực tiếp Juliet & Juan.",
       "not_found": "Không tìm thấy thiệp mời của bạn. Vui lòng dùng liên kết trong email.",
+      "incomplete_events": "Vui lòng phản hồi cho từng khách và từng sự kiện trước khi tiếp tục.",
+      "incomplete_meals": "Vui lòng chọn món ăn cho mỗi khách tham dự Tiệc Cưới.",
+      "incomplete_rsvp": "Vui lòng đảm bảo mọi khách đã phản hồi từng sự kiện và chọn món cho Tiệc Cưới.",
+      "invalid_meal": "Một lựa chọn món ăn không còn khả dụng — vui lòng chọn lại.",
       "unknown": "Đã xảy ra lỗi. Vui lòng thử lại."
     }
   },

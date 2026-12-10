@@ -236,9 +236,57 @@ export function RsvpFlow(props: {
     "rate_limited",
     "deadline_passed",
     "not_found",
+    "incomplete_events",
+    "incomplete_meals",
+    "incomplete_rsvp",
+    "invalid_meal",
   ];
 
+  function validateStep(current: Step): string | null {
+    if (current === "guests") {
+      if (plusOnes.some((p) => !p.firstName.trim() || !p.lastName.trim())) {
+        return "empty_name";
+      }
+      const anyUnanswered =
+        props.guests.some((g) =>
+          props.events.some((e) => !["yes", "no"].includes(guestState[g.id].byEvent[e.id]?.attending ?? "pending")),
+        ) ||
+        plusOnes.some((p) =>
+          props.events.some((e) => !["yes", "no"].includes(p.byEvent[e.id]?.attending ?? "yes")),
+        );
+      if (anyUnanswered) return "incomplete_events";
+    }
+    if (current === "meals") {
+      const missingMeal =
+        props.guests.some((g) =>
+          props.events.some(
+            (e) =>
+              guestState[g.id].byEvent[e.id]?.attending === "yes" &&
+              mealsForEvent(e.id, g.age_type).length > 0 &&
+              !guestState[g.id].byEvent[e.id]?.mealOptionId,
+          ),
+        ) ||
+        plusOnes
+          .filter((p) => p.firstName.trim() && p.lastName.trim())
+          .some((p) =>
+            props.events.some(
+              (e) =>
+                (p.byEvent[e.id]?.attending ?? "yes") === "yes" &&
+                mealsForEvent(e.id, "adult").length > 0 &&
+                !p.byEvent[e.id]?.mealOptionId,
+            ),
+          );
+      if (missingMeal) return "incomplete_meals";
+    }
+    return null;
+  }
+
   function advance(next: Step, complete = false) {
+    const stepError = validateStep(step);
+    if (stepError) {
+      setError(stepError);
+      return;
+    }
     setError(null);
     startTransition(async () => {
       const result = await saveRsvp(props.token, buildPayload(complete));
