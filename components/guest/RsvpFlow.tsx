@@ -87,24 +87,114 @@ export function RsvpFlow(props: {
     }).format(new Date(props.deadline));
   }, [props.deadline, locale, timeZone]);
 
-  const eventNames = props.events.map((e) => e.name).join(t("and"));
+  const intlLocale = locale === "vi" ? "vi-VN" : locale === "es" ? "es-MX" : "en-US";
 
-  function setAttending(guestId: string, attending: Attending) {
+  const eventNames = useMemo(() => {
+    const names = props.events.map((e) => e.name);
+    if (names.length <= 1) return names[0] ?? "";
+    if (names.length === 2) return names.join(t("and"));
+    return `${names.slice(0, -1).join(", ")}${t("and")}${names[names.length - 1]}`;
+  }, [props.events, t]);
+
+  function formatEventMeta(e: EventRow): string {
+    const bits: string[] = [];
+    if (e.starts_at) {
+      const date = new Date(e.starts_at);
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        hour12: false,
+        hour: "2-digit",
+        minute: "2-digit",
+      }).formatToParts(date);
+      const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "0") % 24;
+      const minute = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
+      const isMidnight = hour === 0 && minute === 0;
+      bits.push(
+        new Intl.DateTimeFormat(intlLocale, {
+          month: "short",
+          day: "numeric",
+          ...(isMidnight ? {} : { hour: "numeric", minute: "2-digit" }),
+          timeZone,
+        }).format(date),
+      );
+    }
+    if (e.venue_name && e.venue_name.toUpperCase() !== "TBD") bits.push(e.venue_name);
+    return bits.join(" · ");
+  }
+
+  function mealsForEvent(eventId: string, ageType: GuestRow["age_type"]) {
+    return props.meals.filter(
+      (m) =>
+        (m.event_id === null || m.event_id === eventId) &&
+        (ageType === "adult" ? !m.is_kids_meal : true),
+    );
+  }
+
+  function setAttending(guestId: string, eventId: string, attending: Attending) {
     setGuestState((s) => {
-      const next = { ...s[guestId], byEvent: { ...s[guestId].byEvent } };
-      for (const e of props.events) {
-        next.byEvent[e.id] = { ...next.byEvent[e.id], attending };
-      }
-      return { ...s, [guestId]: next };
+      const prev = s[guestId].byEvent[eventId];
+      return {
+        ...s,
+        [guestId]: {
+          ...s[guestId],
+          byEvent: {
+            ...s[guestId].byEvent,
+            [eventId]: {
+              attending,
+              mealOptionId: attending === "yes" ? (prev?.mealOptionId ?? null) : null,
+            },
+          },
+        },
+      };
     });
   }
 
-  function setMeal(guestId: string, mealOptionId: string) {
-    setGuestState((s) => {
-      const next = { ...s[guestId], byEvent: { ...s[guestId].byEvent } };
-      for (const e of props.events) next.byEvent[e.id] = { ...next.byEvent[e.id], mealOptionId };
-      return { ...s, [guestId]: next };
-    });
+  function setMeal(guestId: string, eventId: string, mealOptionId: string) {
+    setGuestState((s) => ({
+      ...s,
+      [guestId]: {
+        ...s[guestId],
+        byEvent: {
+          ...s[guestId].byEvent,
+          [eventId]: { ...s[guestId].byEvent[eventId], mealOptionId },
+        },
+      },
+    }));
+  }
+
+  function setPlusOneAttending(index: number, eventId: string, attending: Attending) {
+    setPlusOnes((ps) =>
+      ps.map((x, j) => {
+        if (j !== index) return x;
+        const prev = x.byEvent[eventId];
+        return {
+          ...x,
+          byEvent: {
+            ...x.byEvent,
+            [eventId]: {
+              attending,
+              mealOptionId: attending === "yes" ? (prev?.mealOptionId ?? null) : null,
+            },
+          },
+        };
+      }),
+    );
+  }
+
+  function setPlusOneMeal(index: number, eventId: string, mealOptionId: string) {
+    setPlusOnes((ps) =>
+      ps.map((x, j) =>
+        j === index
+          ? {
+              ...x,
+              byEvent: {
+                ...x.byEvent,
+                [eventId]: { attending: "yes" as Attending, mealOptionId },
+              },
+            }
+          : x,
+      ),
+    );
   }
 
   function buildPayload(complete: boolean) {
@@ -161,13 +251,11 @@ export function RsvpFlow(props: {
     });
   }
 
-  const anyoneAttending = props.guests.some((g) =>
-    props.events.some((e) => guestState[g.id].byEvent[e.id].attending === "yes"),
-  );
-
-  // Plus-ones are implicitly attending; the meal step covers both.
   const namedPlusOnes = plusOnes.filter((p) => p.firstName.trim());
-  const hasMealStep = anyoneAttending || namedPlusOnes.length > 0;
+  const anyoneAttending =
+    props.guests.some((g) => props.events.some((e) => guestState[g.id].byEvent[e.id].attending === "yes")) ||
+    namedPlusOnes.some((p) => props.events.some((e) => p.byEvent[e.id]?.attending === "yes"));
+  const hasMealStep = anyoneAttending;
   const stepAfterGuests: Step = hasMealStep ? "meals" : props.questions.length ? "extras" : "review";
   const stepAfterMeals: Step = props.questions.length ? "extras" : "review";
   const stepsLeftFromGuests = (hasMealStep ? 1 : 0) + props.questions.length;
@@ -207,24 +295,41 @@ export function RsvpFlow(props: {
                     {t(g.age_type)}
                   </span>
                 </div>
-                <div className="mt-3.5 flex gap-2">
-                  {(["yes", "no"] as const).map((v) => {
-                    const active = props.events.every((e) => guestState[g.id].byEvent[e.id].attending === v);
+                <div className="mt-4 divide-y divide-[#f1f0ea]">
+                  {props.events.map((e) => {
+                    const meta = formatEventMeta(e);
+                    const current = guestState[g.id].byEvent[e.id]?.attending;
                     return (
-                      <button
-                        key={v}
-                        type="button"
-                        onClick={() => setAttending(g.id, v)}
-                        className={`flex-1 rounded-[10px] py-3 text-[13.5px] font-semibold transition-all duration-200 active:scale-[0.98] ${
-                          active
-                            ? v === "yes"
-                              ? "bg-olive-deep text-cream"
-                              : "bg-rose text-blush"
-                            : "border-[1.5px] border-[#d8d4c2] text-[#4a5147] hover:border-rose"
-                        }`}
-                      >
-                        {v === "yes" ? t("attending") : t("declining")}
-                      </button>
+                      <div key={e.id} className="py-3 first:pt-0 last:pb-0">
+                        {props.events.length > 1 && (
+                          <div className="mb-2 flex items-baseline justify-between gap-2">
+                            <span className="text-[13px] font-semibold text-olive-deep">{e.name}</span>
+                            {meta && <span className="text-[11.5px] text-[#75796a]">{meta}</span>}
+                          </div>
+                        )}
+                        <div className="flex gap-2" role="group" aria-label={`${g.first_name} — ${e.name}`}>
+                          {(["yes", "no"] as const).map((v) => {
+                            const active = current === v;
+                            return (
+                              <button
+                                key={v}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => setAttending(g.id, e.id, v)}
+                                className={`flex-1 rounded-[10px] py-2.5 text-[13px] font-semibold transition-all duration-200 active:scale-[0.98] ${
+                                  active
+                                    ? v === "yes"
+                                      ? "bg-olive-deep text-cream"
+                                      : "bg-rose text-blush"
+                                    : "border-[1.5px] border-[#d8d4c2] text-[#4a5147] hover:border-rose"
+                                }`}
+                              >
+                                {v === "yes" ? t("attending") : t("declining")}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     );
                   })}
                 </div>
@@ -261,6 +366,44 @@ export function RsvpFlow(props: {
                     className="w-1/2 rounded-[10px] border border-[#ddd9c4] bg-cream px-3.5 py-3 text-[13px] outline-none focus:border-olive"
                   />
                 </div>
+                {props.events.length > 1 && (
+                  <div className="mt-4 divide-y divide-[#f1f0ea]">
+                    {props.events.map((e) => {
+                      const meta = formatEventMeta(e);
+                      const current = p.byEvent[e.id]?.attending ?? "yes";
+                      return (
+                        <div key={e.id} className="py-3 first:pt-0 last:pb-0">
+                          <div className="mb-2 flex items-baseline justify-between gap-2">
+                            <span className="text-[13px] font-semibold text-olive-deep">{e.name}</span>
+                            {meta && <span className="text-[11.5px] text-[#75796a]">{meta}</span>}
+                          </div>
+                          <div className="flex gap-2">
+                            {(["yes", "no"] as const).map((v) => {
+                              const active = current === v;
+                              return (
+                                <button
+                                  key={v}
+                                  type="button"
+                                  aria-pressed={active}
+                                  onClick={() => setPlusOneAttending(i, e.id, v)}
+                                  className={`flex-1 rounded-[10px] py-2.5 text-[13px] font-semibold transition-all duration-200 active:scale-[0.98] ${
+                                    active
+                                      ? v === "yes"
+                                        ? "bg-olive-deep text-cream"
+                                        : "bg-rose text-blush"
+                                      : "border-[1.5px] border-[#d8d4c2] text-[#4a5147] hover:border-rose"
+                                  }`}
+                                >
+                                  {v === "yes" ? t("attending") : t("declining")}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             ))}
 
@@ -311,99 +454,122 @@ export function RsvpFlow(props: {
             <h2 className="font-display text-center text-2xl font-semibold text-olive-deep">{t("mealsTitle")}</h2>
             {props.guests
               .filter((g) => props.events.some((e) => guestState[g.id].byEvent[e.id].attending === "yes"))
-              .map((g) => (
-                <div key={g.id} className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
-                  <div className="flex items-center gap-2.5">
-                    <h3 className="font-display flex-1 text-xl font-semibold text-olive-deep">
-                      {g.first_name} {g.last_name}
-                    </h3>
-                    <span className="rounded-full bg-sage-band px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-olive">
-                      {t(g.age_type)}
-                    </span>
+              .map((g) => {
+                const mealEvents = props.events.filter(
+                  (e) =>
+                    guestState[g.id].byEvent[e.id].attending === "yes" &&
+                    mealsForEvent(e.id, g.age_type).length > 0,
+                );
+                return (
+                  <div key={g.id} className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
+                    <div className="flex items-center gap-2.5">
+                      <h3 className="font-display flex-1 text-xl font-semibold text-olive-deep">
+                        {g.first_name} {g.last_name}
+                      </h3>
+                      <span className="rounded-full bg-sage-band px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-olive">
+                        {t(g.age_type)}
+                      </span>
+                    </div>
+                    {mealEvents.map((e) => {
+                      const options = mealsForEvent(e.id, g.age_type);
+                      return (
+                        <div key={e.id} className="mt-3.5">
+                          {props.events.length > 1 && (
+                            <p className="mb-2 text-[11px] font-semibold tracking-[0.14em] uppercase text-rose">
+                              {e.name}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap gap-1.5">
+                            {options.map((m) => {
+                              const selected = guestState[g.id].byEvent[e.id]?.mealOptionId === m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => setMeal(g.id, e.id, m.id)}
+                                  className={`whitespace-nowrap rounded-full px-3.5 py-2 text-[12.5px] font-medium transition-colors duration-150 ${
+                                    selected
+                                      ? "bg-olive-deep text-cream"
+                                      : "border border-[#d8d4c2] text-[#4a5147] hover:border-rose hover:text-rose"
+                                  }`}
+                                >
+                                  {mealName(m, locale)}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <input
+                      value={guestState[g.id].dietary}
+                      onChange={(ev) =>
+                        setGuestState((s) => ({ ...s, [g.id]: { ...s[g.id], dietary: ev.target.value } }))
+                      }
+                      placeholder={t("dietaryPlaceholder")}
+                      className="mt-3 w-full rounded-[10px] border border-[#ddd9c4] bg-cream px-3.5 py-3 text-[13px] outline-none focus:border-olive"
+                    />
                   </div>
-                  <div className="mt-3.5 flex flex-wrap gap-1.5">
-                    {props.meals
-                      .filter((m) => (g.age_type === "adult" ? !m.is_kids_meal : true))
-                      .map((m) => {
-                        const selected = guestState[g.id].byEvent[props.events[0]?.id]?.mealOptionId === m.id;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => setMeal(g.id, m.id)}
-                            className={`whitespace-nowrap rounded-full px-3.5 py-2 text-[12.5px] font-medium transition-colors duration-150 ${
-                              selected
-                                ? "bg-olive-deep text-cream"
-                                : "border border-[#d8d4c2] text-[#4a5147] hover:border-rose hover:text-rose"
-                            }`}
-                          >
-                            {mealName(m, locale)}
-                          </button>
-                        );
-                      })}
-                  </div>
-                  <input
-                    value={guestState[g.id].dietary}
-                    onChange={(ev) =>
-                      setGuestState((s) => ({ ...s, [g.id]: { ...s[g.id], dietary: ev.target.value } }))
-                    }
-                    placeholder={t("dietaryPlaceholder")}
-                    className="mt-3 w-full rounded-[10px] border border-[#ddd9c4] bg-cream px-3.5 py-3 text-[13px] outline-none focus:border-olive"
-                  />
-                </div>
-              ))}
+                );
+              })}
             {plusOnes
               .map((p, i) => ({ p, i }))
-              .filter(({ p }) => p.firstName.trim())
-              .map(({ p, i }) => (
-                <div key={`p1-${i}`} className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
-                  <div className="flex items-center gap-2.5">
-                    <h3 className="font-display flex-1 text-xl font-semibold text-olive-deep">
-                      {p.firstName} {p.lastName}
-                    </h3>
-                    <span className="rounded-full bg-sage-band px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-olive">
-                      {t("adult")}
-                    </span>
+              .filter(
+                ({ p }) =>
+                  p.firstName.trim() &&
+                  props.events.some(
+                    (e) =>
+                      (p.byEvent[e.id]?.attending ?? "yes") === "yes" &&
+                      mealsForEvent(e.id, "adult").length > 0,
+                  ),
+              )
+              .map(({ p, i }) => {
+                const mealEvents = props.events.filter(
+                  (e) =>
+                    (p.byEvent[e.id]?.attending ?? "yes") === "yes" &&
+                    mealsForEvent(e.id, "adult").length > 0,
+                );
+                return (
+                  <div key={`p1-${i}`} className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
+                    <div className="flex items-center gap-2.5">
+                      <h3 className="font-display flex-1 text-xl font-semibold text-olive-deep">
+                        {p.firstName} {p.lastName}
+                      </h3>
+                      <span className="rounded-full bg-sage-band px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-olive">
+                        {t("adult")}
+                      </span>
+                    </div>
+                    {mealEvents.map((e) => (
+                      <div key={e.id} className="mt-3.5">
+                        {props.events.length > 1 && (
+                          <p className="mb-2 text-[11px] font-semibold tracking-[0.14em] uppercase text-rose">
+                            {e.name}
+                          </p>
+                        )}
+                        <div className="flex flex-wrap gap-1.5">
+                          {mealsForEvent(e.id, "adult").map((m) => {
+                            const selected = p.byEvent[e.id]?.mealOptionId === m.id;
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                onClick={() => setPlusOneMeal(i, e.id, m.id)}
+                                className={`whitespace-nowrap rounded-full px-3.5 py-2 text-[12.5px] font-medium transition-colors ${
+                                  selected
+                                    ? "bg-olive-deep text-cream"
+                                    : "border border-[#d8d4c2] text-[#4a5147] hover:border-rose hover:text-rose"
+                                }`}
+                              >
+                                {mealName(m, locale)}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                  <div className="mt-3.5 flex flex-wrap gap-1.5">
-                    {props.meals
-                      .filter((m) => !m.is_kids_meal)
-                      .map((m) => {
-                        const selected = p.byEvent[props.events[0]?.id]?.mealOptionId === m.id;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() =>
-                              setPlusOnes((ps) =>
-                                ps.map((x, j) =>
-                                  j === i
-                                    ? {
-                                        ...x,
-                                        byEvent: Object.fromEntries(
-                                          props.events.map((e) => [
-                                            e.id,
-                                            { attending: "yes" as Attending, mealOptionId: m.id },
-                                          ]),
-                                        ),
-                                      }
-                                    : x,
-                                ),
-                              )
-                            }
-                            className={`whitespace-nowrap rounded-full px-3.5 py-2 text-[12.5px] font-medium transition-colors ${
-                              selected
-                                ? "bg-olive-deep text-cream"
-                                : "border border-[#d8d4c2] text-[#4a5147] hover:border-rose hover:text-rose"
-                            }`}
-                          >
-                            {mealName(m, locale)}
-                          </button>
-                        );
-                      })}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             {error && <p className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
             <div className="flex gap-2">
               <button
@@ -482,37 +648,71 @@ export function RsvpFlow(props: {
         {step === "review" && (
           <motion.div key="review" {...stepMotion} className="mt-7 flex w-full flex-col gap-4">
             <h2 className="font-display text-center text-2xl font-semibold text-olive-deep">{t("reviewTitle")}</h2>
-            <div className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
-              {props.guests.map((g) => {
-                const attending = props.events.some((e) => guestState[g.id].byEvent[e.id].attending === "yes");
-                const mealId = guestState[g.id].byEvent[props.events[0]?.id]?.mealOptionId;
-                const meal = props.meals.find((m) => m.id === mealId);
-                return (
-                  <div key={g.id} className="flex items-center justify-between border-b border-[#f1f0ea] py-3 last:border-0">
-                    <span className="text-[14px] font-medium text-ink">
-                      {g.first_name} {g.last_name}
-                    </span>
-                    <span className={`text-[13px] font-medium ${attending ? "text-olive" : "text-rose"}`}>
-                      {attending ? `${t("reviewAttending")}${meal ? ` · ${mealName(meal, locale)}` : ` · ${t("reviewNoMeal")}`}` : t("reviewDeclining")}
-                    </span>
+            <div className="rounded-2xl border border-[#e7e3d2] bg-white p-5 divide-y divide-[#f1f0ea]">
+              {props.guests.map((g) => (
+                <div key={g.id} className="py-3.5 first:pt-0 last:pb-0">
+                  <p className="text-[14px] font-semibold text-ink">
+                    {g.first_name} {g.last_name}
+                  </p>
+                  <div className="mt-2 space-y-1.5">
+                    {props.events.map((e) => {
+                      const entry = guestState[g.id].byEvent[e.id];
+                      const attending = entry?.attending === "yes";
+                      const hasMeals = mealsForEvent(e.id, g.age_type).length > 0;
+                      const meal = props.meals.find((m) => m.id === entry?.mealOptionId);
+                      return (
+                        <div key={e.id} className="flex items-center justify-between gap-2 text-[13px]">
+                          <span className="text-[#5c6151]">{e.name}</span>
+                          <span className={`font-medium ${attending ? "text-olive" : "text-rose"}`}>
+                            {attending
+                              ? `${t("reviewAttending")}${
+                                  hasMeals
+                                    ? meal
+                                      ? ` · ${mealName(meal, locale)}`
+                                      : ` · ${t("reviewNoMeal")}`
+                                    : ""
+                                }`
+                              : t("reviewDeclining")}
+                          </span>
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              })}
+                </div>
+              ))}
               {plusOnes
                 .filter((p) => p.firstName.trim())
-                .map((p, i) => {
-                  const meal = props.meals.find((m) => m.id === p.byEvent[props.events[0]?.id]?.mealOptionId);
-                  return (
-                    <div key={i} className="flex items-center justify-between border-b border-[#f1f0ea] py-3 last:border-0">
-                      <span className="text-[14px] font-medium text-ink">
-                        {p.firstName} {p.lastName}
-                      </span>
-                      <span className="text-[13px] font-medium text-olive">
-                        {t("reviewAttending")}{meal ? ` · ${mealName(meal, locale)}` : ` · ${t("reviewNoMeal")}`}
-                      </span>
+                .map((p, i) => (
+                  <div key={i} className="py-3.5 first:pt-0 last:pb-0">
+                    <p className="text-[14px] font-semibold text-ink">
+                      {p.firstName} {p.lastName}
+                    </p>
+                    <div className="mt-2 space-y-1.5">
+                      {props.events.map((e) => {
+                        const entry = p.byEvent[e.id];
+                        const attending = (entry?.attending ?? "yes") === "yes";
+                        const hasMeals = mealsForEvent(e.id, "adult").length > 0;
+                        const meal = props.meals.find((m) => m.id === entry?.mealOptionId);
+                        return (
+                          <div key={e.id} className="flex items-center justify-between gap-2 text-[13px]">
+                            <span className="text-[#5c6151]">{e.name}</span>
+                            <span className={`font-medium ${attending ? "text-olive" : "text-rose"}`}>
+                              {attending
+                                ? `${t("reviewAttending")}${
+                                    hasMeals
+                                      ? meal
+                                        ? ` · ${mealName(meal, locale)}`
+                                        : ` · ${t("reviewNoMeal")}`
+                                      : ""
+                                  }`
+                                : t("reviewDeclining")}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
+                  </div>
+                ))}
             </div>
             {error && <p className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
             <div className="flex gap-2">
