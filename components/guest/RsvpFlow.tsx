@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import { useLocale, useTranslations } from "next-intl";
 import { saveRsvp, rememberLocale } from "@/app/(guest)/rsvp/h/[token]/actions";
 import { openPlusOneSlots } from "@/lib/domain/invitation-rules";
@@ -312,9 +312,9 @@ export function RsvpFlow(current: {
         </button>
       )}
       <fieldset disabled={pending || error === "rsvp_changed"} aria-busy={pending} className="w-full min-w-0">
-      <AnimatePresence mode="wait" initial={false}>
+        {/* Unmount the old controls immediately. An exit animation left Send active after Back. */}
         {step === "guests" && (
-          <motion.div key="guests" {...stepMotion} className="mt-7 flex w-full flex-col gap-4">
+          <div className="mt-7 flex w-full flex-col gap-4">
             {props.guests.map((g) => (
               <div key={g.id} className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
                 <div className="flex items-center gap-2.5">
@@ -475,7 +475,7 @@ export function RsvpFlow(current: {
             >
               {pending ? "…" : stepsLeftFromGuests ? t("questionsLeft", { count: stepsLeftFromGuests }) : t("continue")}
             </button>
-          </motion.div>
+          </div>
         )}
 
         {step === "meals" && (
@@ -786,7 +786,6 @@ export function RsvpFlow(current: {
             )}
           </motion.div>
         )}
-      </AnimatePresence>
       </fieldset>
       {step !== "confirmed" && (
         <p className="mt-4 text-center text-xs text-[#5c6151]">{t("saveOnSend")}</p>
@@ -798,7 +797,6 @@ export function RsvpFlow(current: {
 const stepMotion = {
   initial: { opacity: 0, x: 24 },
   animate: { opacity: 1, x: 0 },
-  exit: { opacity: 0, x: -24 },
   transition: spring,
 };
 

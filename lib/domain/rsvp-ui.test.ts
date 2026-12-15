@@ -2,6 +2,7 @@
 import { act, createElement as h } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { NextIntlClientProvider } from "next-intl";
+import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RsvpFlow } from "@/components/guest/RsvpFlow";
 import { saveRsvp } from "@/app/(guest)/rsvp/h/[token]/actions";
@@ -13,15 +14,6 @@ vi.mock("@/app/(guest)/rsvp/h/[token]/actions", () => ({
   saveRsvp: vi.fn(),
   rememberLocale: vi.fn(async () => {}),
 }));
-
-// Keep React state and DOM events real. Skip only transition time.
-vi.mock("framer-motion", async () => {
-  const { createElement, Fragment } = await import("react");
-  const tag = (name: string) => ({ children }: { children: React.ReactNode }) =>
-    createElement(name, null, children);
-  return { AnimatePresence: ({ children }: { children: React.ReactNode }) => createElement(Fragment, null, children),
-    motion: { div: tag("div"), span: tag("span") } };
-});
 
 type Props = React.ComponentProps<typeof RsvpFlow>;
 const props: Props = {
@@ -62,9 +54,30 @@ const buttons = (text: string) => Array.from(container.querySelectorAll("button"
 );
 const click = async (text: string, i = 0) => act(async () => buttons(text)[i].click());
 
+it("ignores late clicks on previous steps and preserves every choice through Review and Back", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 1, maxLength: 5 }), async (choices) => {
+    act(() => root.render(null));
+    const events = choices.map((_, i) => ({ ...props.events[0], id: String(i), name: `Event ${i}` }));
+    await render({ events, meals: [] });
+    for (const [i, yes] of choices.entries()) await click(yes ? en.flow.attending : en.flow.declining, i);
+    const opposite = buttons(choices[0] ? en.flow.declining : en.flow.attending)[0];
+    await click(en.flow.continue);
+    act(() => opposite.click());
+    if (choices.some(Boolean)) await click(en.flow.continue); // Dietary notes
+    expect(container.textContent).toContain(en.flow.reviewTitle);
+    const submit = buttons(en.flow.submit)[0];
+    await click(en.flow.back);
+    await act(async () => submit.click());
+    if (choices.some(Boolean)) await click(en.flow.back);
+    expect(save).not.toHaveBeenCalled();
+    expect(buttons(en.flow.attending).map((b) => b.getAttribute("aria-pressed") === "true")).toEqual(choices);
+  }), { numRuns: 25 });
+});
+
 it.each([["en", en], ["es", es], ["vi", viMessages]] as const)(
   "offers recovery instead of an empty review for missing guests or events (%s)", async (locale, messages) => {
     for (const extra of [{ guests: [] }, { events: [] }]) {
+      act(() => root.render(null)); // Each invitation needs its own roster snapshot.
       await render(extra, locale, messages);
       expect(container.querySelector('[role="alert"]')?.textContent).toBe(messages.flow.errors.invitation_unavailable);
       expect(container.querySelector("a")?.getAttribute("href")).toBe("/rsvp");
