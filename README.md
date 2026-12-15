@@ -34,7 +34,7 @@ Open `http://localhost:3006/admin`. The development command `npm run dev:login -
 | `SESSION_SECRET` | Signs the guest session |
 | `NEXT_PUBLIC_APP_URL` | Base URL for links. Defaults to `http://localhost:3006`. |
 | `RESEND_API_KEY`, `RESEND_FROM`, `RESEND_REPLY_TO` | Configure production email. Without an API key, local development writes previews to `.emails/`. |
-| `RESEND_WEBHOOK_SECRET` | Verifies delivery events at `/api/webhooks/resend` |
+| `RESEND_WEBHOOK_SECRET` | Optional. Enables verified delivery updates at `/api/webhooks/resend`. |
 | `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Optional shared rate limits. Otherwise production calls PostgreSQL `consume_rate_limit`. |
 | `CRON_SECRET` | Separate secret for the Monday sync at 15:00 UTC |
 | `GOOGLE_SERVICE_ACCOUNT_EMAIL`, `GOOGLE_PRIVATE_KEY`, `SAVE_THE_DATE_SHEET_ID`, `SAVE_THE_DATE_RANGE` | Optional Google Sheets sync. The route skips a sync without credentials. |
@@ -48,7 +48,9 @@ Open `http://localhost:3006/admin`. The development command `npm run dev:login -
 5. Apply the verified migrations before the application release. Production access checks depend on `consume_rate_limit`.
 6. Configure the production environment in Vercel.
 7. Verify the Supabase Auth redirect URL for `/admin/auth/callback`.
-8. Configure Resend to send delivery events to `/api/webhooks/resend`.
+
+Email and RSVPs work without a webhook. By default, the CRM skips callbacks and records a successful send as `sent`.
+To track delivery and suppress addresses after bounces or complaints, configure the Resend webhook and set `RESEND_WEBHOOK_SECRET`.
 
 The public flow opens a household after a name or email search and confirmation. Treat a direct RSVP link as private.
 

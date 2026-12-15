@@ -3,7 +3,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { POST } from "@/app/api/webhooks/resend/route";
 
 const { rpc, config } = vi.hoisted(() => ({
-  rpc: vi.fn(), config: { RESEND_WEBHOOK_SECRET: "" },
+  rpc: vi.fn(), config: { RESEND_WEBHOOK_SECRET: undefined as string | undefined },
 }));
 vi.mock("@/lib/supabase/admin", () => ({ adminDb: () => ({ rpc }) }));
 vi.mock("@/lib/env", () => ({ env: () => config }));
@@ -23,12 +23,23 @@ beforeEach(() => {
   config.RESEND_WEBHOOK_SECRET = "whsec_" + Buffer.from("test").toString("base64");
 });
 
+it("skips callbacks without reading the body or writing to the database when tracking is off", async () => {
+  config.RESEND_WEBHOOK_SECRET = undefined;
+  const request = new Request("https://example.test", {
+    method: "POST", body: JSON.stringify({ type: "email.bounced", data: { email_id: "receipt" } }),
+  });
+  const response = await POST(request);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ skipped: "not_configured" });
+  expect(request.bodyUsed).toBe(false);
+  expect(rpc).not.toHaveBeenCalled();
+});
+
 it("rejects unverified and stale events before any database access", async () => {
+  expect((await POST(new Request("https://example.test", { method: "POST" }))).status).toBe(401);
   expect((await callback(0,false)).status).toBe(401);
   expect((await callback(-310)).status).toBe(401);
   expect((await callback(310)).status).toBe(401);
-  config.RESEND_WEBHOOK_SECRET = "";
-  expect((await callback()).status).toBe(503);
   expect(rpc).not.toHaveBeenCalled();
 });
 

@@ -22,9 +22,9 @@ function verifySvix(secret: string, id: string, timestamp: string, payload: stri
 
 export async function POST(request: Request) {
   const secret = env().RESEND_WEBHOOK_SECRET;
-  const payload = await request.text();
+  if (!secret) return NextResponse.json({ skipped: "not_configured" });
 
-  if (!secret) return NextResponse.json({ error: "webhook not configured" }, { status: 503 });
+  const payload = await request.text();
   const id = request.headers.get("svix-id") ?? "";
   {
     const timestamp = request.headers.get("svix-timestamp") ?? "";
