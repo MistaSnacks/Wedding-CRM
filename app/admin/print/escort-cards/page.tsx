@@ -1,7 +1,6 @@
 import { requireAdmin } from "@/lib/admin-auth";
 import { forWedding } from "@/lib/data/scope";
-import * as households from "@/lib/data/households";
-import type { SeatAssignmentRow, SeatingTableRow } from "@/lib/types";
+import { reportData } from "@/lib/reports/guest";
 
 export const dynamic = "force-dynamic";
 
@@ -9,21 +8,11 @@ export const dynamic = "force-dynamic";
 export default async function EscortCardsPage() {
   const admin = await requireAdmin();
   const scope = forWedding(admin.weddingId);
-  const [hhs, { data: seats }, { data: tables }] = await Promise.all([
-    households.list(scope),
-    scope.db.from("seat_assignments").select("guest_id, event_id, table_id, seat_number").eq("wedding_id", scope.weddingId),
-    scope.db.from("seating_tables").select("id, event_id, name, capacity, shape, pos_x, pos_y").eq("wedding_id", scope.weddingId),
-  ]);
-
-  const cards = hhs
-    .flatMap((h) => h.guests)
-    .map((g) => {
-      const seat = ((seats ?? []) as SeatAssignmentRow[]).find((s) => s.guest_id === g.id);
-      const table = seat ? ((tables ?? []) as SeatingTableRow[]).find((t) => t.id === seat.table_id) : null;
-      return table ? { name: `${g.first_name} ${g.last_name}`, table: table.name } : null;
-    })
-    .filter(Boolean) as Array<{ name: string; table: string }>;
-
+  const { seated, events } = await reportData(scope, "seating");
+  const cards = seated.map(({ g, seat, event }) => ({
+    name: `${g.first_name} ${g.last_name}`,
+    table: events.length > 1 ? `${event} · ${seat.name}` : seat.name,
+  }));
   cards.sort((a, b) => a.name.localeCompare(b.name));
 
   return (

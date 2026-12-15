@@ -1,17 +1,17 @@
+import { readAll } from "./query";
+import * as facts from "./guest-facts";
+import { matchesGuestQuery } from "@/lib/search/guest-query";
 import type { WeddingScope } from "./scope";
 import type {
   HouseholdRow,
   GuestRow,
   EventRow,
   ResponseRow,
-  AnswerRow,
   ActivityRow,
   HouseholdFilter,
 } from "@/lib/types";
 import * as activity from "./activity";
 import { liveResponses } from "./event-rules";
-import { newAccessToken, newInviteCode } from "./imports";
-import { normalizeInviteCode } from "@/lib/domain/invitation-rules";
 import { invalidateCache } from "@/lib/limiter";
 
 /**
@@ -29,86 +29,53 @@ const HOUSEHOLD_COLS =
 export type HouseholdWithGuests = HouseholdRow & { guests: GuestRow[] };
 
 export type HouseholdDetail = HouseholdWithGuests & {
+  rsvp_revision: string;
+  contact_revision: string;
   events: EventRow[];
   responses: ResponseRow[];
-  answers: AnswerRow[];
   activity: ActivityRow[];
 };
 
-export async function list(scope: WeddingScope): Promise<HouseholdWithGuests[]> {
-  const { data, error } = await scope.db
-    .from("households")
+/** The public lookup and sheet matcher need only names and the contact email. */
+export function entryList(scope: WeddingScope) {
+  return readAll(() => scope.db.from("households")
+    .select("id,display_name,email,guests(id,first_name,last_name)")
+    .eq("wedding_id", scope.weddingId).eq("guests.wedding_id", scope.weddingId)
+    .is("archived_at", null).order("display_name").order("id"));
+}
+
+export function list(scope: WeddingScope): Promise<HouseholdWithGuests[]> {
+  return readAll(() => scope.db.from("households")
     .select(`${HOUSEHOLD_COLS}, guests(*)`)
-    .eq("wedding_id", scope.weddingId)
-    .order("display_name");
-  if (error) throw new Error(error.message);
-  return (data ?? []) as unknown as HouseholdWithGuests[];
+    .eq("wedding_id", scope.weddingId).eq("guests.wedding_id", scope.weddingId)
+    .is("archived_at", null).order("display_name").order("id")) as unknown as Promise<HouseholdWithGuests[]>;
 }
 
 export async function search(
   scope: WeddingScope,
   q: { text?: string; filter?: HouseholdFilter; limit?: number },
 ): Promise<HouseholdWithGuests[]> {
-  let query = scope.db
-    .from("households")
-    .select(`${HOUSEHOLD_COLS}, guests(*)`)
-    .eq("wedding_id", scope.weddingId)
-    .order("display_name")
-    .limit(q.limit ?? 200);
-
-  if (q.text?.trim()) {
-    const t = q.text.trim();
-    // Match household name/email/phone; guest names matched below in JS
-    query = query.or(`display_name.ilike.%${t}%,email.ilike.%${t}%,phone.ilike.%${t}%`);
-  }
-
-  const { data, error } = await query;
-  if (error) throw new Error(error.message);
-  let rows = (data ?? []) as unknown as HouseholdWithGuests[];
-
-  // Guest-name text search fallback: widen to all, filter in JS
-  if (q.text?.trim() && rows.length === 0) {
-    const all = await list(scope);
-    const t = q.text.trim().toLowerCase();
-    rows = all.filter((h) =>
-      h.guests.some((g) => `${g.first_name} ${g.last_name}`.toLowerCase().includes(t)),
-    );
-  }
-
   const f = q.filter ?? "all";
-  if (f === "all") return rows;
-
-  // Response-dependent filters need responses
-  const needsResponses = ["attending", "missing_meal", "no_table"].includes(f);
-  let responses: ResponseRow[] = [];
-  let assignedGuestIds = new Set<string>();
-  if (needsResponses) {
-    const [{ data: r }, { data: invites }, { data: seats }] = await Promise.all([
-      scope.db
-        .from("guest_event_responses")
-        .select("guest_id, event_id, attending, meal_option_id, responded_at, responded_via")
-        .eq("wedding_id", scope.weddingId),
-      scope.db
-        .from("household_event_invites")
-        .select("household_id, event_id")
-        .eq("wedding_id", scope.weddingId),
-      scope.db.from("seat_assignments").select("guest_id").eq("wedding_id", scope.weddingId),
-    ]);
-    // Only invite-backed responses: a retained "yes" from an event the
-    // household was since un-invited from must not surface it under
-    // "attending" or "missing a meal".
-    responses = liveResponses(
-      (r ?? []) as ResponseRow[],
-      invites ?? [],
-      rows.flatMap((h) => h.guests.map((g) => ({ id: g.id, household_id: h.id }))),
-    );
-    assignedGuestIds = new Set((seats ?? []).map((s: { guest_id: string }) => s.guest_id));
+  const needsReplies = ["attending", "missing_meal", "no_table"].includes(f);
+  const [rows, replies, invites, seats] = await Promise.all([
+    list(scope),
+    needsReplies ? facts.replies(scope) : [],
+    needsReplies ? facts.invites(scope) : [],
+    f === "no_table" ? facts.seats(scope) : [],
+  ]);
+  const matching = new Set<string>();
+  if (needsReplies) {
+    const assigned = new Set(seats.map(facts.guestEventKey));
+    for (const r of liveResponses(replies, invites, rows.flatMap(h => h.guests))) {
+      if (r.attending !== "yes") continue;
+      if (f === "missing_meal" && r.meal_option_id) continue;
+      if (f === "no_table" && assigned.has(facts.guestEventKey(r))) continue;
+      matching.add(r.guest_id);
+    }
   }
-  const attendingGuestIds = new Set(
-    responses.filter((r) => r.attending === "yes").map((r) => r.guest_id),
-  );
-
+  // Apply a caller's limit to matches, never to the unfiltered directory.
   return rows.filter((h) => {
+    if (q.text && !matchesGuestQuery(q.text, h)) return false;
     switch (f) {
       case "pending":
         return h.rsvp_status === "pending";
@@ -117,165 +84,102 @@ export async function search(
       case "declined":
         return h.rsvp_status === "declined";
       case "attending":
-        return h.guests.some((g) => attendingGuestIds.has(g.id));
+      case "missing_meal":
+      case "no_table":
+        return h.guests.some((g) => matching.has(g.id));
+      case "missing_guests":
+        return h.guests.length === 0;
       case "families":
         return h.guests.length >= 3;
       case "plus_ones":
         return h.plus_one_slots > 0 || h.guests.some((g) => g.origin === "plus_one");
       case "children":
         return h.guests.some((g) => g.age_type !== "adult");
-      case "missing_meal":
-        return h.guests.some((g) =>
-          responses.some(
-            (r) => r.guest_id === g.id && r.attending === "yes" && !r.meal_option_id,
-          ),
-        );
       case "dietary":
         return h.guests.some((g) => g.dietary_restrictions || g.allergies);
       case "accessibility":
         return h.guests.some((g) => g.accessibility_needs);
-      case "no_table":
-        return h.guests.some((g) => attendingGuestIds.has(g.id) && !assignedGuestIds.has(g.id));
       case "vip":
         return h.guests.some((g) => g.is_vip) || h.tags.includes("VIP");
-      default:
+      case "all":
         return true;
+      default:
+        throw new Error("Unknown household filter.");
     }
-  });
+  }).slice(0, q.limit);
 }
 
-export async function getDetail(scope: WeddingScope, id: string): Promise<HouseholdDetail> {
+export async function getDetail(scope: WeddingScope, id: string): Promise<HouseholdDetail | null> {
   const { data, error } = await scope.db
     .from("households")
-    .select(`${HOUSEHOLD_COLS}, guests(*)`)
+    .select(`${HOUSEHOLD_COLS}, rsvp_revision, contact_revision, guests(*)`)
     .eq("wedding_id", scope.weddingId)
+    .eq("guests.wedding_id", scope.weddingId)
+    .is("archived_at", null)
     .eq("id", id)
-    .single();
+    .maybeSingle();
   if (error) throw new Error(error.message);
-  const household = data as unknown as HouseholdWithGuests;
+  if (!data) return null;
+  const household = data as unknown as HouseholdWithGuests & { rsvp_revision: string; contact_revision: string };
 
-  const [{ data: invites }, { data: responses }, { data: answers }, act] = await Promise.all([
+  const [invitesResult, repliesResult, act] = await Promise.all([
     scope.db
       .from("household_event_invites")
       .select("event_id, events(id, name, starts_at, venue_name, rsvp_enabled, seating_published_at, sort_order)")
       .eq("wedding_id", scope.weddingId)
       .eq("household_id", id),
-    scope.db
-      .from("guest_event_responses")
-      .select("guest_id, event_id, attending, meal_option_id, responded_at, responded_via")
-      .eq("wedding_id", scope.weddingId)
-      .in("guest_id", household.guests.map((g) => g.id)),
-    scope.db
-      .from("rsvp_answers")
-      .select("question_id, household_id, guest_id, value")
-      .eq("wedding_id", scope.weddingId)
-      .eq("household_id", id),
+    household.guests.length
+      ? scope.db
+          .from("guest_event_responses")
+          .select("guest_id, event_id, attending, meal_option_id, responded_at, responded_via")
+          .eq("wedding_id", scope.weddingId)
+          .in("guest_id", household.guests.map((g) => g.id))
+      : { data: [], error: null },
     activity.forHousehold(scope, id),
   ]);
 
-  const events = ((invites ?? []) as unknown as Array<{ events: EventRow }>)
+  for (const result of [invitesResult, repliesResult]) {
+    if (result.error) throw new Error(result.error.message);
+  }
+  const events = ((invitesResult.data ?? []) as unknown as Array<{ events: EventRow }>)
     .map((i) => i.events)
     .sort((a, b) => a.sort_order - b.sort_order);
 
   return {
     ...household,
     events,
-    responses: (responses ?? []) as ResponseRow[],
-    answers: (answers ?? []) as AnswerRow[],
+    responses: (repliesResult.data ?? []) as ResponseRow[],
     activity: act,
   };
 }
 
-export async function byInviteCode(scope: WeddingScope, code: string): Promise<HouseholdRow | null> {
-  const normalized = normalizeInviteCode(code);
-  if (!normalized) return null;
-
-  const { data } = await scope.db
-    .from("households")
-    .select(HOUSEHOLD_COLS)
-    .eq("wedding_id", scope.weddingId)
-    .ilike("invite_code", normalized)
-    .maybeSingle();
-  return (data as HouseholdRow) ?? null;
-}
-
 export async function byId(scope: WeddingScope, id: string): Promise<HouseholdRow | null> {
-  const { data } = await scope.db
+  const { data, error } = await scope.db
     .from("households")
     .select(HOUSEHOLD_COLS)
+    .is("archived_at", null)
     .eq("wedding_id", scope.weddingId)
     .eq("id", id)
     .maybeSingle();
+  if (error) throw new Error(error.message);
   return (data as HouseholdRow) ?? null;
-}
-
-export async function byAccessToken(scope: WeddingScope, token: string): Promise<HouseholdRow | null> {
-  const { data } = await scope.db
-    .from("households")
-    .select(HOUSEHOLD_COLS)
-    .eq("wedding_id", scope.weddingId)
-    .eq("access_token", token)
-    .maybeSingle();
-  return (data as HouseholdRow) ?? null;
-}
-
-/**
- * Fuzzy find for "find my invitation": trigram-ish match on household display
- * name OR any guest name, AND the email must match the household contact email
- * (case-insensitive). Returns minimal info — the caller emails a link, never
- * opens the household directly.
- */
-export async function fuzzyFind(
-  scope: WeddingScope,
-  name: string,
-  email: string,
-): Promise<{ id: string; email: string; access_token: string; preferred_locale: string } | null> {
-  const all = await list(scope);
-  const n = name.trim().toLowerCase();
-  const e = email.trim().toLowerCase();
-  if (!n || !e) return null;
-
-  const match = all.find((h) => {
-    if ((h.email ?? "").toLowerCase() !== e) return false;
-    if (h.display_name.toLowerCase().includes(n)) return true;
-    return h.guests.some((g) => {
-      const full = `${g.first_name} ${g.last_name}`.toLowerCase();
-      return full.includes(n) || n.includes(g.last_name.toLowerCase());
-    });
-  });
-
-  return match && match.email
-    ? { id: match.id, email: match.email, access_token: match.access_token, preferred_locale: match.preferred_locale }
-    : null;
 }
 
 export async function update(
   scope: WeddingScope,
   id: string,
-  patch: Partial<
-    Pick<
-      HouseholdRow,
-      | "display_name"
-      | "primary_contact_name"
-      | "email"
-      | "phone"
-      | "max_party_size"
-      | "plus_one_slots"
-      | "preferred_locale"
-      | "tags"
-      | "internal_notes"
-      | "mailing_address"
-      | "rsvp_status"
-    >
-  >,
-  actorId?: string,
-): Promise<void> {
-  const { error } = await scope.db
-    .from("households")
+  patch: Partial<Pick<HouseholdRow, "display_name" | "email" | "phone" | "max_party_size" |
+    "plus_one_slots" | "internal_notes" | "mailing_address">>,
+  actorId: string,
+  revision: string,
+): Promise<"saved" | "changed" | "occupied_slots"> {
+  const { data, error } = await scope.db.from("households")
     .update({ ...patch, updated_at: new Date().toISOString() })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id);
+    .eq("wedding_id", scope.weddingId).eq("id", id).is("archived_at", null)
+    .eq("contact_revision", revision).select("id").maybeSingle();
+  if (error?.message === "occupied_slots") return "occupied_slots";
   if (error) throw new Error(error.message);
+  if (!data) return "changed";
   invalidateMetrics(scope);
   await activity.log(scope, {
     householdId: id,
@@ -284,94 +188,38 @@ export async function update(
     action: "household.updated",
     payload: { fields: Object.keys(patch) },
   });
+  return "saved";
 }
 
-/**
- * Creates one household with its named guests — the review inbox's "this is
- * somebody new" path.
- *
- * Crucially it also writes `household_event_invites` for every event marked
- * `visibility = 'all'`. Skipping that is a silent failure: the household exists,
- * looks fine in the list, and simply never appears on any event — which is what
- * happened to three households during the one-off merge and had to be repaired
- * by hand afterwards.
- */
+/** The household, its guests, open invitations and activity commit together. */
 export async function createWithGuests(
   scope: WeddingScope,
   input: {
     displayName: string;
+    primaryContactName?: string;
     email?: string | null;
     phone?: string | null;
+    maxPartySize?: number;
+    plusOneSlots?: number;
     mailingAddress?: Record<string, string> | null;
     preferredLocale?: string;
     internalNotes?: string | null;
     rsvpStatus?: "pending" | "declined";
     guests: Array<{ firstName: string; lastName: string }>;
+    operationId?: string;
   },
   actorId?: string,
 ): Promise<{ id: string }> {
-  const { data: household, error } = await scope.db
-    .from("households")
-    .insert({
-      wedding_id: scope.weddingId,
-      display_name: input.displayName,
-      primary_contact_name: input.displayName,
-      email: input.email ?? null,
-      phone: input.phone ?? null,
-      mailing_address: input.mailingAddress ?? null,
-      preferred_locale: input.preferredLocale ?? "en",
-      internal_notes: input.internalNotes ?? null,
-      rsvp_status: input.rsvpStatus ?? "pending",
-      invite_code: newInviteCode(),
-      access_token: newAccessToken(),
-      max_party_size: Math.max(1, input.guests.length),
-      plus_one_slots: 0,
-    })
-    .select("id")
-    .single();
-  if (error) throw new Error(error.message);
-
-  if (input.guests.length) {
-    const { error: guestErr } = await scope.db.from("guests").insert(
-      input.guests.map((g) => ({
-        wedding_id: scope.weddingId,
-        household_id: household.id,
-        first_name: g.firstName,
-        last_name: g.lastName || "—",
-        origin: "named" as const,
-      })),
-    );
-    if (guestErr) throw new Error(guestErr.message);
-  }
-
-  const { data: openEvents, error: eventErr } = await scope.db
-    .from("events")
-    .select("id")
-    .eq("wedding_id", scope.weddingId)
-    .eq("visibility", "all");
-  if (eventErr) throw new Error(eventErr.message);
-
-  if (openEvents?.length) {
-    const { error: inviteErr } = await scope.db.from("household_event_invites").upsert(
-      openEvents.map((e) => ({
-        household_id: household.id,
-        event_id: e.id,
-        wedding_id: scope.weddingId,
-      })),
-    );
-    if (inviteErr) throw new Error(inviteErr.message);
-  }
-
-  invalidateMetrics(scope);
-  await activity.log(scope, {
-    householdId: household.id,
-    actorType: "admin",
-    actorId,
-    action: "household.created",
-    payload: { source: "save_the_date", events: openEvents?.length ?? 0 },
+  const { operationId, ...record } = input;
+  const { data, error } = await scope.db.rpc("create_household_atomic", {
+    p_wedding_id: scope.weddingId,
+    p_input: record,
+    p_actor_id: actorId ?? null,
+    p_operation_id: operationId ?? crypto.randomUUID(),
   });
-
-  return { id: household.id };
+  if (error) throw new Error(error.message);
+  invalidateMetrics(scope);
+  return { id: data as string };
 }
 
 export async function remove(scope: WeddingScope, id: string, actorId?: string): Promise<void> {
@@ -391,12 +239,4 @@ export async function remove(scope: WeddingScope, id: string, actorId?: string):
     action: "household.removed",
     payload: { name: data.display_name },
   });
-}
-
-export async function setPreferredLocale(scope: WeddingScope, id: string, locale: string): Promise<void> {
-  await scope.db
-    .from("households")
-    .update({ preferred_locale: locale })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id);
 }

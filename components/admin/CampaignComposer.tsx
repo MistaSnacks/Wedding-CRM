@@ -62,9 +62,9 @@ export function CampaignComposer() {
   });
 
   const doSend = withForm(async (fd) => {
-    const count = review?.count ?? 0;
-    await sendCampaign(fd);
-    setSent(count);
+    const result = await sendCampaign(fd);
+    if (result.failed) setError(`The provider accepted ${result.sent} emails and did not confirm ${result.failed}. Check History before sending again.`);
+    else setSent(result.sent);
     setReview(null);
     router.refresh();
   });
@@ -95,7 +95,7 @@ export function CampaignComposer() {
         <label className="flex flex-1 flex-col gap-1 text-[11px] font-semibold tracking-wide text-[#6b7167]">
           AUDIENCE
           <select name="audience" className={inputCls}>
-            <option value="not_responded">Hasn&apos;t responded</option>
+            <option value="not_responded">No reply or incomplete, no reminder in 7 days</option>
             <option value="all">Everyone</option>
             <option value="attending">Attending</option>
             <option value="declined">Declined</option>
@@ -176,8 +176,8 @@ export function CampaignComposer() {
             {review.skippedNames.length > 0 && (
               <>
                 {" "}
-                <strong>{review.skippedNames.length}</strong> ha
-                {review.skippedNames.length === 1 ? "s" : "ve"} no email address and will be skipped.
+                <strong>{review.skippedNames.length}</strong> skipped.
+                Check the email address, guest list and event invitations. We also skip suppressed addresses.
               </>
             )}
           </p>

@@ -6,7 +6,7 @@ import { emailStrings, localeOf } from "./strings";
 
 /**
  * All outbound email goes through sendEmail. With no RESEND_API_KEY the
- * rendered HTML is written to .emails/*.html (dev fallback) — never throws.
+ * local server writes a preview to .emails. Production reports no receipt.
  */
 export async function sendEmail(args: {
   to: string;
@@ -17,6 +17,7 @@ export async function sendEmail(args: {
 }): Promise<{ id: string | null }> {
   const e = env();
   if (!e.RESEND_API_KEY) {
+    if (process.env.NODE_ENV === "production") return { id: null };
     const dir = path.join(process.cwd(), ".emails");
     await mkdir(dir, { recursive: true });
     const safe = args.subject.replace(/[^a-z0-9]+/gi, "-").slice(0, 60);
@@ -75,16 +76,6 @@ ${
 </table>
 <table role="presentation" width="520"><tr><td align="center" style="font-family:Helvetica,Arial,sans-serif;font-size:11px;color:#8a8f86;padding-top:16px;">September 18, 2027 · Guadalajara, México</td></tr></table>
 </td></tr></table></body></html>`;
-}
-
-export async function sendVerificationEmail(args: { to: string; accessToken: string; locale: string }) {
-  const s = emailStrings[localeOf(args.locale)];
-  const url = `${env().NEXT_PUBLIC_APP_URL}/rsvp/h/${args.accessToken}`;
-  return sendEmail({
-    to: args.to,
-    subject: s.verifySubject,
-    html: emailShell({ heading: s.verifyHeading, body: s.verifyBody, cta: { label: s.verifyCta, url }, footer: s.verifyIgnore }),
-  });
 }
 
 /**

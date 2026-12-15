@@ -146,14 +146,15 @@ export function buildHousehold(
   const declaredMax = mapping.maxPartySize ? parseInt(first.row[mapping.maxPartySize] ?? "", 10) : NaN;
   // maxPartySize deliberately excludes namedPlusOnes: those people already
   // have rows in group.rows, so counting them again would inflate the cap.
-  const maxPartySize = Number.isFinite(declaredMax) && declaredMax > 0
-    ? declaredMax
-    : group.rows.length + explicitSlots + group.blankLines.length;
+  const seatsNeeded = group.rows.length + explicitSlots + group.blankLines.length;
+  const maxPartySize = declaredMax > 0 ? declaredMax : seatsNeeded;
 
-  if (maxPartySize < group.rows.length) {
+  if (maxPartySize > 2_147_483_647 || plusOneSlots > 2_147_483_647) {
+    errors.push({ line: first.line, message: `"${displayName}": party size or plus-one count is too large.` });
+  } else if (maxPartySize < seatsNeeded) {
     errors.push({
       line: first.line,
-      message: `"${displayName}": max party size ${maxPartySize} is smaller than its ${group.rows.length} guests.`,
+      message: `"${displayName}": max party size ${maxPartySize} is smaller than the ${seatsNeeded} seats needed.`,
     });
   }
 

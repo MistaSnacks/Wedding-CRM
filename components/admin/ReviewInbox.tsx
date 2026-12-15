@@ -2,11 +2,8 @@
 
 import { useState, useTransition } from "react";
 import {
-  createHouseholdFrom,
-  ignoreSubmission,
-  matchToHousehold,
+  decideSubmission,
   syncNow,
-  undoSubmission,
   type ActionResult,
 } from "@/app/admin/(dashboard)/imports/review-actions";
 
@@ -20,6 +17,7 @@ export type InboxCandidate = {
 
 export type InboxItem = {
   id: string;
+  version: string | null;
   name: string;
   email: string;
   phone: string;
@@ -33,6 +31,7 @@ export type InboxItem = {
 
 export type AppliedItem = {
   id: string;
+  version: string | null;
   name: string;
   householdName: string;
   fields: string[];
@@ -154,7 +153,7 @@ export function ReviewInbox(props: {
                     <button
                       type="button"
                       disabled={pending}
-                      onClick={() => run(() => matchToHousehold(item.id, c.householdId))}
+                      onClick={() => run(() => decideSubmission({ id: item.id, version: item.version }, "match", c.householdId))}
                       className="shrink-0 rounded-lg bg-olive-deep px-3.5 py-2 text-[12.5px] font-semibold text-cream transition-colors hover:bg-rose disabled:opacity-50 max-md:w-full"
                     >
                       This is them
@@ -178,7 +177,7 @@ export function ReviewInbox(props: {
               <button
                 type="button"
                 disabled={pending}
-                onClick={() => run(() => createHouseholdFrom(item.id))}
+                onClick={() => run(() => decideSubmission({ id: item.id, version: item.version }, "create"))}
                 className="rounded-lg border border-[#dddbd0] px-3.5 py-2 text-[12.5px] font-medium text-ink transition-colors hover:border-rose hover:text-rose disabled:opacity-50"
               >
                 Add as someone new
@@ -186,7 +185,7 @@ export function ReviewInbox(props: {
               <button
                 type="button"
                 disabled={pending}
-                onClick={() => run(() => ignoreSubmission(item.id))}
+                onClick={() => run(() => decideSubmission({ id: item.id, version: item.version }, "ignore"))}
                 className="rounded-lg border border-[#dddbd0] px-3.5 py-2 text-[12.5px] font-medium text-ink transition-colors hover:border-rose hover:text-rose disabled:opacity-50"
               >
                 Not a guest
@@ -224,7 +223,7 @@ export function ReviewInbox(props: {
                 <button
                   type="button"
                   disabled={pending}
-                  onClick={() => run(() => undoSubmission(a.id))}
+                  onClick={() => run(() => decideSubmission({ id: a.id, version: a.version }, "undo"))}
                   className="shrink-0 font-medium text-rose hover:underline disabled:opacity-50"
                 >
                   Undo

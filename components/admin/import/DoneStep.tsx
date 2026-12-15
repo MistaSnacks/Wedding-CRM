@@ -12,18 +12,20 @@ export function DoneStep({
   households,
   guests,
   skipped,
+  replayed,
   onDownloadSkipped,
   onImportAnother,
 }: {
   households: number;
   guests: number;
   skipped: ImportProblem[];
+  replayed: boolean;
   onDownloadSkipped: (problems: ImportProblem[], filename: string) => void;
   onImportAnother: () => void;
 }) {
   return (
     <section className="rounded-2xl border border-hairline bg-white/60 p-6 sm:p-8">
-      <p className="text-[11px] font-semibold tracking-[0.14em] text-olive uppercase">Imported</p>
+      <p className="text-[11px] font-semibold tracking-[0.14em] text-olive uppercase">{replayed ? "Already imported" : "Imported"}</p>
       <h2 className="font-display mt-1.5 text-[32px] leading-tight font-medium text-olive-deep sm:text-[38px]">
         Your guest list is ready
       </h2>
@@ -33,7 +35,9 @@ export function DoneStep({
         {guests.toLocaleString()} {guests === 1 ? "guest" : "guests"}
       </p>
       <p className="mt-2 max-w-[62ch] text-[13px] leading-relaxed text-[#6b7167]">
-        Every invitation now has its own invite code and RSVP link, generated automatically.
+        {replayed
+          ? "We found the same file and column choices in an earlier import. These are the original totals. No duplicates were added."
+          : "Every invitation now has its own invite code and RSVP link, generated automatically."}
       </p>
 
       {skipped.length > 0 && (

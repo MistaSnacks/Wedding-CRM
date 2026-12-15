@@ -465,7 +465,7 @@ if (MODE.sql) {
 }
 
 if (!MODE.apply) {
-  // Dry run is the default, matching scripts/std-check.mjs: confirmation before
+  // Dry run is the default. Request confirmation before
   // configuration. Nothing is written and no database is contacted.
   console.log(JSON.stringify(report("dry-run", { wrote: false }), null, 1));
   process.exit(0);

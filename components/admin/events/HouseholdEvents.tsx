@@ -14,10 +14,12 @@ import { setHouseholdInvite } from "@/app/admin/(dashboard)/events/actions";
  */
 export function HouseholdEvents({
   householdId,
+  canEdit,
   events,
   invited,
 }: {
   householdId: string;
+  canEdit: boolean;
   events: Array<{ id: string; name: string; whenLabel: string | null; rsvpEnabled: boolean }>;
   invited: string[];
 }) {
@@ -42,7 +44,7 @@ export function HouseholdEvents({
         }
       } catch {
         setChosen(before);
-        setError("That didn't save — the connection dropped. Nothing was changed.");
+        setError("The connection dropped. Refresh to check which invitations were saved.");
       }
     });
   }
@@ -69,6 +71,7 @@ export function HouseholdEvents({
               >
                 <input
                   type="checkbox"
+                  disabled={!canEdit || pending}
                   checked={isChosen}
                   onChange={() => toggle(event.id)}
                   className="h-4 w-4 accent-[#3b4823]"
@@ -101,7 +104,7 @@ export function HouseholdEvents({
       )}
 
       <p className="mt-2.5 text-[12px] leading-relaxed text-muted">
-        {"Saves as you tick. Unticking keeps any reply they've already sent, so you can put them back."}
+        {canEdit && "Saves as you tick. Unticking keeps any reply they've already sent, so you can put them back."}
       </p>
     </div>
   );

@@ -8,12 +8,11 @@ import {
   validateCsv,
   summarize,
   type CsvMapping,
-  type CsvValidation,
   type ImportContext,
   type ImportProblem,
   type RowError,
 } from "@/lib/csv";
-import { commitCsvImport, validateCsvImport } from "@/app/admin/(dashboard)/imports/actions";
+import { commitCsvImport } from "@/app/admin/(dashboard)/imports/actions";
 import { UploadStep } from "./import/UploadStep";
 import { ReviewStep } from "./import/ReviewStep";
 import { DoneStep } from "./import/DoneStep";
@@ -29,20 +28,7 @@ type Step = "upload" | "review" | "done";
  * The central inversion versus the old wizard: a dropped file goes straight
  * to Review. Configuration is reachable from Review, never ahead of it.
  */
-export function ImportWizard({
-  events,
-  mealOptions,
-}: {
-  events: Array<{ id: string; name: string }>;
-  mealOptions: Array<{ id: string; name: string }>;
-}) {
-  /**
-   * The same ImportContext the server action builds. The preview must be given
-   * the real meal options: without them `resolveMeal` cannot match anything and
-   * warns "doesn't match any meal option" for every row with a mapped meal
-   * column, so a valid 400-row sheet previews as 400 warnings. A dry run whose
-   * output differs from the commit defeats the point of having one.
-   */
+export function ImportWizard({ events, mealOptions }: ImportContext) {
   const context = useMemo<ImportContext>(() => ({ events, mealOptions }), [events, mealOptions]);
 
   const [step, setStep] = useState<Step>("upload");
@@ -50,10 +36,12 @@ export function ImportWizard({
   const [headers, setHeaders] = useState<string[]>([]);
   const [rows, setRows] = useState<Record<string, string>[]>([]);
   const [mapping, setMapping] = useState<CsvMapping | null>(null);
-  const [validation, setValidation] = useState<CsvValidation | null>(null);
-  const [runId, setRunId] = useState<string | null>(null);
+  const validation = useMemo(
+    () => mapping ? validateCsv(rows, mapping, context) : null,
+    [rows, mapping, context],
+  );
   const [commitErrors, setCommitErrors] = useState<RowError[] | null>(null);
-  const [done, setDone] = useState<{ households: number; guests: number; skipped: ImportProblem[] } | null>(null);
+  const [done, setDone] = useState<{ households: number; guests: number; skipped: ImportProblem[]; replayed: boolean } | null>(null);
   const [reading, setReading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [columnsOpen, setColumnsOpen] = useState(false);
@@ -71,23 +59,11 @@ export function ImportWizard({
    * so her own correction can push the count up. That is correct, and it is
    * also the single most alarming thing on the screen if left unexplained.
    */
-  const [warningsAdded, setWarningsAdded] = useState(0);
+  const [warningsBeforeFix, setWarningsBeforeFix] = useState<number | null>(null);
   const [pending, startTransition] = useTransition();
 
-  /**
-   * Bumped on every mapping/file mutation. A dry run captures the current
-   * value when it starts; if it's changed by the time the response lands,
-   * the mapping it validated is no longer the one on screen, and the
-   * response is stale and must not resurrect `runId`. Without this, a slow
-   * dry-run response arriving after a mapping edit could re-arm Commit for
-   * a shape that specific run never actually validated.
-   *
-   * The import sequence below re-checks it after *every* await, not just the
-   * first: the mapping controls stay mounted while an import runs, so the
-   * window between the dry run landing and the commit leaving is just as
-   * racy as the window before it.
-   */
-  const generation = useRef(0);
+  const readingFile = useRef(0);
+  const submitting = useRef(false);
 
   const summary = useMemo(
     () => (validation && mapping ? summarize(validation, rows, mapping) : null),
@@ -107,10 +83,10 @@ export function ImportWizard({
     setFileError(null);
     setReading(true);
     setFilename(file.name);
-    // A new file invalidates any dry run in flight for the previous one.
-    generation.current += 1;
+    const request = ++readingFile.current;
     try {
       const text = await readSpreadsheet(file);
+      if (request !== readingFile.current) return;
       const parsed = parseCsv(text);
       if (parsed.rows.length === 0) {
         setFileError(
@@ -123,12 +99,10 @@ export function ImportWizard({
       setHeaders(parsed.headers);
       setRows(parsed.rows);
       setMapping(detected);
-      setValidation(validateCsv(parsed.rows, detected, context));
-      setRunId(null);
       setCommitErrors(null);
       setDone(null);
       setApplied([]);
-      setWarningsAdded(0);
+      setWarningsBeforeFix(null);
       setColumnsOpen(missingNames);
       setColumnsReason(
         missingNames
@@ -137,20 +111,18 @@ export function ImportWizard({
       );
       setStep("review");
     } catch {
+      if (request !== readingFile.current) return;
       setFileError(
         "We couldn't read that file. It needs to be a spreadsheet saved as CSV or Excel — in Google Sheets that's File → Download → Comma-separated values.",
       );
     } finally {
-      setReading(false);
+      if (request === readingFile.current) setReading(false);
     }
   }
 
-  /** Every mapping mutation revalidates locally and disarms the dry run. */
   function applyMapping(next: CsvMapping) {
-    generation.current += 1;
+    if (submitting.current) return;
     setMapping(next);
-    setValidation(validateCsv(rows, next, context));
-    setRunId(null);
     setCommitErrors(null);
     // Inline fixes were written into the previously mapped name column. Point
     // either name column somewhere else and those repairs no longer apply to
@@ -161,33 +133,12 @@ export function ImportWizard({
     }
     // Whatever the last repair did to the warning count, the note explaining it
     // is about a screen that no longer exists after a remap.
-    setWarningsAdded(0);
+    setWarningsBeforeFix(null);
     if (next.firstName && next.lastName) setColumnsReason(null);
   }
 
-  /**
-   * Repairs one cell in place and re-derives the whole screen from it.
-   *
-   * An edit changes the data being imported, which makes it exactly as
-   * dangerous to an in-flight dry run as a mapping change: bumping
-   * `generation` and clearing `runId` together is what stops a slow dry-run
-   * response, validated against the pre-edit rows, from landing afterwards and
-   * re-arming Commit for data that run never saw. Both are required — `runId`
-   * alone would still be resurrected by the stale response's `setRunId`.
-   *
-   * Re-running `validateCsv` wholesale rather than striking the problem out of
-   * the summary is deliberate. A restored surname is a grouping input: it can
-   * move that guest onto a different invitation, close a "someone may be
-   * missing" warning, or change the household totals. Re-validation gets all of
-   * that right for free; patching a list would get only the list right.
-   *
-   * The same path serves a first repair and a correction to one, so a typo is
-   * fixed by the identical gesture that made it. `applied` is keyed by sheet
-   * line for exactly that reason: re-editing a row updates its entry instead of
-   * adding a second one, and the tally stays honest.
-   */
   function applyRowFix(fix: RowFix, raw: string) {
-    if (!mapping) return;
+    if (!mapping || submitting.current) return;
     const value = raw.trim();
     if (!value) return;
 
@@ -196,19 +147,9 @@ export function ImportWizard({
     if ((rows[index]?.[fix.column] ?? "").trim() === value) return;
 
     const next = rows.map((row, i) => (i === index ? { ...row, [fix.column]: value } : row));
-    /* Compared against the validation currently on screen, not a re-derived
-       one: the number she is watching move is the one that must be explained.
-       `summarize` maps warnings one-for-one, so these lengths are the counts
-       printed in the section header. */
-    const before = validation?.warnings.length ?? 0;
-    const revalidated = validateCsv(next, mapping, context);
-
-    generation.current += 1;
+    setWarningsBeforeFix(validation?.warnings.length ?? 0);
     setRows(next);
-    setValidation(revalidated);
-    setRunId(null);
     setCommitErrors(null);
-    setWarningsAdded(Math.max(0, revalidated.warnings.length - before));
     setApplied((list) => {
       const entry: AppliedFix = { line: fix.line, field: fix.field, column: fix.column };
       return list.some((a) => a.line === fix.line)
@@ -237,60 +178,42 @@ export function ImportWizard({
     applyMapping({ ...mapping, events: next.length > 0 ? next : undefined });
   }
 
-  /**
-   * One button, two server calls, in the required order: the dry run persists
-   * an `imports` row and returns the run id; the commit is only ever reached
-   * with a `runId` this very sequence produced, so a commit can never precede
-   * a dry run. Each `await` is followed by the staleness check — a mapping
-   * edit mid-flight aborts the sequence rather than committing a shape that
-   * was never validated.
-   */
   function importNow() {
-    if (!mapping || pending) return;
-    const startedAt = generation.current;
+    if (!mapping || pending || submitting.current) return;
+    submitting.current = true;
     const skipped = summary?.problems.errors ?? [];
     setCommitErrors(null);
-
     startTransition(async () => {
-      const dry = await validateCsvImport(filename, rows, mapping);
-      if (generation.current !== startedAt) return; // stale — mapping/file changed since this run started
-      if (!dry.ok) {
-        setRunId(null);
-        setCommitErrors(dry.errors);
-        return;
+      try {
+        const result = await commitCsvImport(filename, rows, mapping, context);
+        if (!result.ok) {
+          setCommitErrors(result.errors);
+          return;
+        }
+        setDone({ ...result, skipped });
+        setStep("done");
+      } catch {
+        setCommitErrors([{ line: 0, message: "We couldn’t confirm this import. Check your guest list, or retry with the same file and column choices." }]);
+      } finally {
+        submitting.current = false;
       }
-      setRunId(dry.runId);
-
-      if (generation.current !== startedAt) return; // stale — do not commit an unvalidated shape
-      const committed = await commitCsvImport(dry.runId, rows, mapping);
-      if (generation.current !== startedAt) return;
-
-      if (!committed.ok) {
-        setCommitErrors(committed.errors);
-        return;
-      }
-      setDone({ households: committed.households, guests: committed.guests, skipped });
-      setRunId(null);
-      setStep("done");
     });
   }
 
   function startOver() {
-    generation.current += 1;
+    if (submitting.current) return;
     setStep("upload");
     setFilename("");
     setHeaders([]);
     setRows([]);
     setMapping(null);
-    setValidation(null);
-    setRunId(null);
     setCommitErrors(null);
     setDone(null);
     setFileError(null);
     setColumnsOpen(false);
     setColumnsReason(null);
     setApplied([]);
-    setWarningsAdded(0);
+    setWarningsBeforeFix(null);
   }
 
   /**
@@ -324,6 +247,7 @@ export function ImportWizard({
       <DoneStep
         households={done.households}
         guests={done.guests}
+        replayed={done.replayed}
         skipped={done.skipped}
         onDownloadSkipped={downloadProblems}
         onImportAnother={startOver}
@@ -345,7 +269,7 @@ export function ImportWizard({
         fixFor={fixFor}
         onFix={applyRowFix}
         fixed={fixed}
-        warningsAdded={warningsAdded}
+        warningsAdded={warningsBeforeFix === null ? 0 : Math.max(0, summary.problems.warnings.length - warningsBeforeFix)}
         columnMatches={
           <ColumnMatches
             open={columnsOpen}

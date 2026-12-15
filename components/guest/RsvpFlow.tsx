@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { useLocale, useTranslations } from "next-intl";
 import { saveRsvp, rememberLocale } from "@/app/(guest)/rsvp/h/[token]/actions";
 import { openPlusOneSlots } from "@/lib/domain/invitation-rules";
 import { mealName } from "@/lib/domain/meal-name";
-import type { GuestRow, EventRow, MealOptionRow, QuestionRow, ResponseRow, Attending, Locale } from "@/lib/types";
+import type { EventRow, MealOptionRow, QuestionRow, Attending, Locale } from "@/lib/types";
+import { availableMeals, checkReplies, type RsvpGuest, type RsvpReply, type RsvpDraft } from "@/lib/domain/rsvp-flow";
 import type { GuestTableInfo } from "@/app/(guest)/rsvp/h/[token]/page";
 
 type Step = "guests" | "meals" | "extras" | "review" | "confirmed";
@@ -17,6 +18,7 @@ type GuestState = {
 };
 
 type PlusOneState = {
+  clientId: string;
   firstName: string;
   lastName: string;
   byEvent: Record<string, { attending: Attending; mealOptionId: string | null }>;
@@ -24,25 +26,17 @@ type PlusOneState = {
 
 const spring = { type: "spring" as const, stiffness: 260, damping: 26 };
 
-export function RsvpFlow(props: {
+export function RsvpFlow(current: {
   token: string;
-  locale: string;
-  household: { displayName: string; maxPartySize: number; plusOneSlots: number; rsvpStatus: string };
-  guests: GuestRow[];
+  revision: string;
+  household: { displayName: string; maxPartySize: number; plusOneSlots: number; preferredLocale?: string };
+  guests: RsvpGuest[];
   events: EventRow[];
   meals: MealOptionRow[];
   questions: QuestionRow[];
-  responses: ResponseRow[];
+  responses: RsvpReply[];
   deadline: string | null;
   deadlinePassed: boolean;
-  /**
-   * The wedding's own timezone. The deadline is a real instant, so the day it
-   * falls on depends entirely on where you stand — without this the server
-   * renders in UTC and the browser re-renders in whatever zone the guest is
-   * sitting in, which is both a hydration mismatch and the wrong date for
-   * anyone outside UTC. Falls back to UTC so the two halves at least agree
-   * until `page.tsx` passes the stored value.
-   */
   /** The venue's zone. Required: a default here would silently render a wrong date. */
   timeZone: string;
   tableInfo: GuestTableInfo;
@@ -51,14 +45,21 @@ export function RsvpFlow(props: {
   const locale = useLocale() as Locale;
   const [step, setStep] = useState<Step>("guests");
   const [pending, startTransition] = useTransition();
-  const [error, setError] = useState<string | null>(null);
+  const [saveError, setError] = useState<string | null>(null);
+  // A language refresh preserves React state. Keep the roster that owns the draft.
+  const [props] = useState(current);
+  const { revision } = props;
+  const error = step !== "confirmed" && current.revision !== revision ? "rsvp_changed" : saveError;
+  const previousLocale = useRef(props.household.preferredLocale);
+  useEffect(() => {
+    if (previousLocale.current === locale) return;
+    previousLocale.current = locale;
+    void rememberLocale(props.token, locale).catch(() => {});
+  }, [props.token, locale]);
 
   // Slots are only offered when the server would also accept them: both a
   // plus-one grant AND party-size headroom must exist.
-  const openSlots = openPlusOneSlots(
-    { maxPartySize: props.household.maxPartySize, plusOneSlots: props.household.plusOneSlots },
-    props.guests.map((g) => ({ id: g.id, origin: g.origin })),
-  );
+  const openSlots = openPlusOneSlots(props.household, props.guests);
 
   const [guestState, setGuestState] = useState<Record<string, GuestState>>(() => {
     const init: Record<string, GuestState> = {};
@@ -66,7 +67,7 @@ export function RsvpFlow(props: {
       const byEvent: GuestState["byEvent"] = {};
       for (const e of props.events) {
         const r = props.responses.find((r) => r.guest_id === g.id && r.event_id === e.id);
-        byEvent[e.id] = { attending: r?.attending ?? "pending", mealOptionId: r?.meal_option_id ?? null };
+        byEvent[e.id] = { attending: r?.attending ?? "pending", mealOptionId: r?.attending === "yes" ? r.meal_option_id : null };
       }
       init[g.id] = { byEvent, dietary: g.dietary_restrictions ?? "" };
     }
@@ -122,12 +123,8 @@ export function RsvpFlow(props: {
     return bits.join(" · ");
   }
 
-  function mealsForEvent(eventId: string, ageType: GuestRow["age_type"]) {
-    return props.meals.filter(
-      (m) =>
-        (m.event_id === null || m.event_id === eventId) &&
-        (ageType === "adult" ? !m.is_kids_meal : true),
-    );
+  function mealsForEvent(eventId: string, ageType: RsvpGuest["age_type"]) {
+    return availableMeals(props.meals, eventId, ageType);
   }
 
   function setAttending(guestId: string, eventId: string, attending: Attending) {
@@ -197,7 +194,7 @@ export function RsvpFlow(props: {
     );
   }
 
-  function buildPayload(complete: boolean) {
+  function buildPayload(complete: boolean): RsvpDraft {
     return {
       responses: props.guests.flatMap((g) =>
         props.events.map((e) => ({
@@ -207,17 +204,16 @@ export function RsvpFlow(props: {
           meal_option_id: guestState[g.id].byEvent[e.id].mealOptionId,
         })),
       ),
-      new_plus_ones: plusOnes
-        .filter((p) => p.firstName.trim() && p.lastName.trim())
-        .map((p) => ({
-          first_name: p.firstName,
-          last_name: p.lastName,
-          responses: props.events.map((e) => ({
-            event_id: e.id,
-            attending: (p.byEvent[e.id]?.attending ?? "yes") as Attending,
-            meal_option_id: p.byEvent[e.id]?.mealOptionId ?? null,
-          })),
+      new_plus_ones: plusOnes.map((p) => ({
+        client_id: p.clientId,
+        first_name: p.firstName,
+        last_name: p.lastName,
+        responses: props.events.map((e) => ({
+          event_id: e.id,
+          attending: p.byEvent[e.id]?.attending ?? "pending",
+          meal_option_id: p.byEvent[e.id]?.mealOptionId ?? null,
         })),
+      })),
       guest_fields: props.guests.map((g) => ({ guest_id: g.id, dietary_restrictions: guestState[g.id].dietary })),
       answers: props.questions.map((q) => ({
         question_id: q.id,
@@ -228,6 +224,8 @@ export function RsvpFlow(props: {
   }
 
   const KNOWN_ERRORS = [
+    "invitation_unavailable",
+    "rsvp_changed",
     "no_plus_one_slot",
     "over_party_size",
     "unknown_guest",
@@ -242,76 +240,54 @@ export function RsvpFlow(props: {
     "invalid_meal",
   ];
 
-  function validateStep(current: Step): string | null {
-    if (current === "guests") {
-      if (plusOnes.some((p) => !p.firstName.trim() || !p.lastName.trim())) {
-        return "empty_name";
-      }
-      const anyUnanswered =
-        props.guests.some((g) =>
-          props.events.some((e) => !["yes", "no"].includes(guestState[g.id].byEvent[e.id]?.attending ?? "pending")),
-        ) ||
-        plusOnes.some((p) =>
-          props.events.some((e) => !["yes", "no"].includes(p.byEvent[e.id]?.attending ?? "yes")),
-        );
-      if (anyUnanswered) return "incomplete_events";
-    }
-    if (current === "meals") {
-      const missingMeal =
-        props.guests.some((g) =>
-          props.events.some(
-            (e) =>
-              guestState[g.id].byEvent[e.id]?.attending === "yes" &&
-              mealsForEvent(e.id, g.age_type).length > 0 &&
-              !guestState[g.id].byEvent[e.id]?.mealOptionId,
-          ),
-        ) ||
-        plusOnes
-          .filter((p) => p.firstName.trim() && p.lastName.trim())
-          .some((p) =>
-            props.events.some(
-              (e) =>
-                (p.byEvent[e.id]?.attending ?? "yes") === "yes" &&
-                mealsForEvent(e.id, "adult").length > 0 &&
-                !p.byEvent[e.id]?.mealOptionId,
-            ),
-          );
-      if (missingMeal) return "incomplete_meals";
-    }
-    return null;
+  function back(to: Step) {
+    setError(null);
+    setStep(to);
   }
 
-  function advance(next: Step, complete = false) {
-    const stepError = validateStep(step);
+  function advance(next: Step) {
+    const draft = buildPayload(next === "confirmed");
+    const stepError = checkReplies(props, draft, step !== "guests");
     if (stepError) {
       setError(stepError);
       return;
     }
     setError(null);
-    startTransition(async () => {
-      const result = await saveRsvp(props.token, buildPayload(complete));
-      if (!result.ok) {
-        setError(KNOWN_ERRORS.includes(result.error) ? result.error : "unknown");
-        return;
-      }
+    // Any persisted reply can affect attendance, meals and reminders. Only Send commits.
+    if (next !== "confirmed") {
       setStep(next);
-      if (complete) window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+    startTransition(async () => {
+      try {
+        const result = await saveRsvp(props.token, draft, revision);
+        if (!result.ok) {
+          setError(KNOWN_ERRORS.includes(result.error) ? result.error : "unknown");
+          return;
+        }
+        setStep(next);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } catch {
+        setError("unknown");
+      }
     });
   }
 
   const namedPlusOnes = plusOnes.filter((p) => p.firstName.trim());
-  const anyoneAttending =
-    props.guests.some((g) => props.events.some((e) => guestState[g.id].byEvent[e.id].attending === "yes")) ||
-    namedPlusOnes.some((p) => props.events.some((e) => p.byEvent[e.id]?.attending === "yes"));
-  const hasMealStep = anyoneAttending;
+  const hasMealStep = props.guests.some((g) =>
+    props.events.some((e) => guestState[g.id].byEvent[e.id].attending === "yes"),
+  ) || namedPlusOnes.some((p) => props.events.some((e) =>
+    p.byEvent[e.id]?.attending === "yes" && mealsForEvent(e.id, "adult").length > 0,
+  ));
   const stepAfterGuests: Step = hasMealStep ? "meals" : props.questions.length ? "extras" : "review";
   const stepAfterMeals: Step = props.questions.length ? "extras" : "review";
   const stepsLeftFromGuests = (hasMealStep ? 1 : 0) + props.questions.length;
 
-  if (props.deadlinePassed && props.household.rsvpStatus !== "completed") {
-    return (
-      <Shell displayName={props.household.displayName} sub={t("deadlinePassed")} eventNames={eventNames} deadlineText="" />
-    );
+  if (current.deadlinePassed) {
+    return <RsvpUnavailable reason="deadlinePassed" tableInfo={current.tableInfo} />;
+  }
+  if (!props.guests.length || !props.events.length || error === "invitation_unavailable") {
+    return <RsvpUnavailable reason="errors.invitation_unavailable" />;
   }
 
   return (
@@ -326,10 +302,16 @@ export function RsvpFlow(props: {
         {deadlineText && t("deadline", { date: deadlineText })}
       </p>
 
-      {props.tableInfo && step !== "confirmed" && (
-        <TableReveal info={props.tableInfo} />
+      {current.tableInfo && step !== "confirmed" && (
+        <TableReveal info={current.tableInfo} />
       )}
 
+      {error === "rsvp_changed" && (
+        <button type="button" onClick={() => window.location.reload()} className="mt-4 font-semibold text-olive-deep underline">
+          {t("reload")}
+        </button>
+      )}
+      <fieldset disabled={pending || error === "rsvp_changed"} aria-busy={pending} className="w-full min-w-0">
       <AnimatePresence mode="wait" initial={false}>
         {step === "guests" && (
           <motion.div key="guests" {...stepMotion} className="mt-7 flex w-full flex-col gap-4">
@@ -385,7 +367,7 @@ export function RsvpFlow(props: {
             ))}
 
             {plusOnes.map((p, i) => (
-              <div key={i} className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
+              <div key={p.clientId} className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
                 <div className="flex items-center justify-between">
                   <h3 className="font-display text-xl font-semibold text-olive-deep">{t("addGuest")}</h3>
                   <button
@@ -414,7 +396,6 @@ export function RsvpFlow(props: {
                     className="w-1/2 rounded-[10px] border border-[#ddd9c4] bg-cream px-3.5 py-3 text-[13px] outline-none focus:border-olive"
                   />
                 </div>
-                {props.events.length > 1 && (
                   <div className="mt-4 divide-y divide-[#f1f0ea]">
                     {props.events.map((e) => {
                       const meta = formatEventMeta(e);
@@ -451,25 +432,26 @@ export function RsvpFlow(props: {
                       );
                     })}
                   </div>
-                )}
               </div>
             ))}
 
             {plusOnes.length < openSlots && (
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const clientId = crypto.randomUUID();
                   setPlusOnes((ps) => [
                     ...ps,
                     {
+                      clientId,
                       firstName: "",
                       lastName: "",
                       byEvent: Object.fromEntries(
                         props.events.map((e) => [e.id, { attending: "yes" as Attending, mealOptionId: null }]),
                       ),
                     },
-                  ])
-                }
+                  ]);
+                }}
                 className="flex items-center gap-3.5 rounded-2xl border-[1.5px] border-dashed border-[#c68e86] p-4 text-left transition-colors hover:bg-blush/50"
               >
                 <span className="flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-blush text-xl font-light text-rose">
@@ -484,7 +466,7 @@ export function RsvpFlow(props: {
               </button>
             )}
 
-            {error && <p className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
+            {error && <p role="alert" className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
             <button
               type="button"
               disabled={pending}
@@ -493,7 +475,6 @@ export function RsvpFlow(props: {
             >
               {pending ? "…" : stepsLeftFromGuests ? t("questionsLeft", { count: stepsLeftFromGuests }) : t("continue")}
             </button>
-            <p className="text-center text-xs text-[#75796a]">{t("autosave")}</p>
           </motion.div>
         )}
 
@@ -506,7 +487,7 @@ export function RsvpFlow(props: {
                 const mealEvents = props.events.filter(
                   (e) =>
                     guestState[g.id].byEvent[e.id].attending === "yes" &&
-                    mealsForEvent(e.id, g.age_type).length > 0,
+                    (mealsForEvent(e.id, g.age_type).length > 0 || guestState[g.id].byEvent[e.id].mealOptionId),
                 );
                 return (
                   <div key={g.id} className="rounded-2xl border border-[#e7e3d2] bg-white p-5">
@@ -520,12 +501,16 @@ export function RsvpFlow(props: {
                     </div>
                     {mealEvents.map((e) => {
                       const options = mealsForEvent(e.id, g.age_type);
+                      const previous = props.meals.find((m) => !m.is_active && m.id === guestState[g.id].byEvent[e.id].mealOptionId);
                       return (
                         <div key={e.id} className="mt-3.5">
                           {props.events.length > 1 && (
                             <p className="mb-2 text-[11px] font-semibold tracking-[0.14em] uppercase text-rose">
                               {e.name}
                             </p>
+                          )}
+                          {previous && (
+                            <p className="mb-2 text-sm text-olive-deep">{t("previousMeal", { meal: mealName(previous, locale)! })}</p>
                           )}
                           <div className="flex flex-wrap gap-1.5">
                             {options.map((m) => {
@@ -618,11 +603,11 @@ export function RsvpFlow(props: {
                   </div>
                 );
               })}
-            {error && <p className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
+            {error && <p role="alert" className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setStep("guests")}
+                onClick={() => back("guests")}
                 className="rounded-xl border-[1.5px] border-[#d8d4c2] px-6 py-4 text-[15px] font-medium text-[#4a5147] transition-colors hover:border-rose hover:text-rose"
               >
                 {t("back")}
@@ -672,11 +657,11 @@ export function RsvpFlow(props: {
                 )}
               </div>
             ))}
-            {error && <p className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
+            {error && <p role="alert" className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setStep(hasMealStep ? "meals" : "guests")}
+                onClick={() => back(hasMealStep ? "meals" : "guests")}
                 className="rounded-xl border-[1.5px] border-[#d8d4c2] px-6 py-4 text-[15px] font-medium text-[#4a5147] transition-colors hover:border-rose hover:text-rose"
               >
                 {t("back")}
@@ -706,7 +691,7 @@ export function RsvpFlow(props: {
                     {props.events.map((e) => {
                       const entry = guestState[g.id].byEvent[e.id];
                       const attending = entry?.attending === "yes";
-                      const hasMeals = mealsForEvent(e.id, g.age_type).length > 0;
+                      const hasMeals = !!entry?.mealOptionId || mealsForEvent(e.id, g.age_type).length > 0;
                       const meal = props.meals.find((m) => m.id === entry?.mealOptionId);
                       return (
                         <div key={e.id} className="flex items-center justify-between gap-2 text-[13px]">
@@ -762,11 +747,11 @@ export function RsvpFlow(props: {
                   </div>
                 ))}
             </div>
-            {error && <p className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
+            {error && <p role="alert" className="text-center text-sm text-rose">{t(`errors.${error}`)}</p>}
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setStep(props.questions.length ? "extras" : hasMealStep ? "meals" : "guests")}
+                onClick={() => back(props.questions.length ? "extras" : hasMealStep ? "meals" : "guests")}
                 className="rounded-xl border-[1.5px] border-[#d8d4c2] px-6 py-4 text-[15px] font-medium text-[#4a5147] transition-colors hover:border-rose hover:text-rose"
               >
                 {t("back")}
@@ -774,7 +759,7 @@ export function RsvpFlow(props: {
               <button
                 type="button"
                 disabled={pending}
-                onClick={() => advance("confirmed", true)}
+                onClick={() => advance("confirmed")}
                 className="flex-1 rounded-xl bg-olive-deep py-4 text-[15px] font-semibold text-cream transition-all duration-200 hover:-translate-y-px hover:bg-rose hover:shadow-[0_8px_18px_rgba(177,117,101,0.35)] active:scale-[0.97] disabled:opacity-60 motion-reduce:transition-none"
               >
                 {pending ? "…" : t("submit")}
@@ -794,7 +779,7 @@ export function RsvpFlow(props: {
             <Petals />
             <h2 className="font-display text-4xl font-medium text-olive-deep">{t("confirmedTitle")}</h2>
             <p className="max-w-[300px] text-[14px] leading-relaxed text-[#5c6151]">
-              {anyoneAttending ? t("confirmedBody") : t("confirmedBody")}
+              {t("confirmedBody")}
             </p>
             {deadlineText && (
               <p className="text-[12.5px] text-[#75796a]">{t("confirmedEdit", { date: deadlineText })}</p>
@@ -802,7 +787,10 @@ export function RsvpFlow(props: {
           </motion.div>
         )}
       </AnimatePresence>
-      <LocaleSaver token={props.token} />
+      </fieldset>
+      {step !== "confirmed" && (
+        <p className="mt-4 text-center text-xs text-[#5c6151]">{t("saveOnSend")}</p>
+      )}
     </div>
   );
 }
@@ -814,11 +802,22 @@ const stepMotion = {
   transition: spring,
 };
 
-function Shell(props: { displayName: string; sub: string; eventNames: string; deadlineText: string }) {
+export function RsvpUnavailable({ reason, tableInfo }: {
+  reason: "loadFailed" | "errors.invitation_unavailable" | "deadlinePassed";
+  tableInfo?: GuestTableInfo;
+}) {
+  const t = useTranslations("flow");
   return (
-    <div className="mx-auto flex w-full max-w-[420px] flex-col items-center px-6 pt-16 text-center">
-      <h1 className="font-display text-4xl font-medium text-olive-deep">{props.displayName}</h1>
-      <p className="mt-4 text-[14px] leading-relaxed text-[#5c6151]">{props.sub}</p>
+    <div className="mx-auto flex w-full max-w-[420px] flex-col items-center gap-5 px-6 pt-16 text-center">
+      <h1 className="font-display text-4xl font-medium text-olive-deep">Juliet &amp; Juan</h1>
+      <p role="alert" className="text-[15px] leading-relaxed text-[#5c6151]">{t(reason)}</p>
+      {tableInfo && <TableReveal info={tableInfo} />}
+      {reason !== "deadlinePassed" && (
+        <button type="button" onClick={() => window.location.reload()} className="w-full rounded-xl bg-olive-deep py-4 font-semibold text-cream">
+          {t("reload")}
+        </button>
+      )}
+      <a href="/rsvp" className="font-medium text-olive-deep underline underline-offset-4">{t("backToSearch")}</a>
     </div>
   );
 }
@@ -871,14 +870,4 @@ function Petals() {
       ))}
     </div>
   );
-}
-
-function LocaleSaver({ token }: { token: string }) {
-  const locale = useLocale();
-  // Server actions may not run during render — persist the language
-  // preference as an effect after mount / locale change.
-  useEffect(() => {
-    void rememberLocale(token, locale);
-  }, [token, locale]);
-  return null;
 }

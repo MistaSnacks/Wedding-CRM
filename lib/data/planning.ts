@@ -1,7 +1,6 @@
 import { readAll } from "./query";
 import type { WeddingScope } from "./scope";
 import { headcountEstimate, validCalendarDay } from "./planning-rules";
-import { invalidateCache } from "@/lib/limiter";
 import * as vendors from "./vendors";
 import * as activity from "./activity";
 
@@ -25,10 +24,6 @@ export async function createTask(scope: WeddingScope, input: { title: string; du
   }
   if (error) throw new Error(error.message);
   await activity.log(scope, { actorType: "admin", actorId, action: "planning.task_created", payload: { taskId: input.operationId, title: input.title } });
-}
-export async function completeTask(scope: WeddingScope, id: string, complete: boolean) {
-  const { data, error } = await scope.db.from("planning_tasks").update({ completed_at: complete ? new Date().toISOString() : null, updated_at: new Date().toISOString() }).eq("wedding_id", scope.weddingId).eq("id", id).select("id").single();
-  if (error || !data) throw new Error(error?.message ?? "Task not found.");
 }
 export async function documents(scope: WeddingScope, vendorId?: string): Promise<VendorDocument[]> {
   if (vendorId) await vendors.get(scope, vendorId);
@@ -58,11 +53,4 @@ export async function headcountProposals(scope: WeddingScope): Promise<Headcount
     const count = new Set(responses.filter(r => { const g = guestById.get(r.guest_id); return r.event_id === link.event_id && g && invited.has(`${g.household_id}:${r.event_id}`) && (link.age_scope === "all" || g.age_type === link.age_scope); }).map(r => r.guest_id)).size;
     return [{ itemId: item.id, itemName: item.name, eventId: event.id, eventName: event.name, ageScope: link.age_scope, unitPriceCents: Number(link.unit_price_cents), count, currentCents: item.estimated_cents, proposedCents: headcountEstimate(count, Number(link.unit_price_cents)), currency: item.currency }];
   });
-}
-export async function applyHeadcount(scope: WeddingScope, expected: HeadcountProposal, actorId: string) {
-  const { error } = await scope.db.rpc("apply_headcount_estimate", { p_wedding_id: scope.weddingId, p_item_id: expected.itemId,
-    p_event_id: expected.eventId, p_age_scope: expected.ageScope, p_expected_count: expected.count,
-    p_expected_unit: expected.unitPriceCents, p_expected_estimate: expected.currentCents, p_currency: expected.currency, p_actor_id: actorId });
-  if (error) throw new Error(error.message);
-  invalidateCache(`metrics:${scope.weddingId}`);
 }

@@ -138,6 +138,7 @@ export type SeatAssignmentRow = {
 export type SubmitRsvpPayload = {
   responses: Array<{ guest_id: string; event_id: string; attending: Attending; meal_option_id?: string | null }>;
   new_plus_ones?: Array<{
+    client_id: string;
     first_name: string;
     last_name: string;
     responses: Array<{ event_id: string; attending: Attending; meal_option_id?: string | null }>;
@@ -155,6 +156,7 @@ export type HouseholdFilter =
   | "declined"
   | "started"
   | "families"
+  | "missing_guests"
   | "plus_ones"
   | "children"
   | "missing_meal"

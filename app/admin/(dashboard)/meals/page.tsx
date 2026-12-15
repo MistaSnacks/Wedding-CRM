@@ -1,40 +1,14 @@
-import { defaultScope } from "@/lib/data/scope";
-import * as households from "@/lib/data/households";
-import { liveResponses } from "@/lib/data/event-rules";
-import type { ResponseRow, MealOptionRow, EventRow, SeatAssignmentRow, SeatingTableRow } from "@/lib/types";
+import { requireAdmin } from "@/lib/admin-auth";
+import { forWedding } from "@/lib/data/scope";
+import { reportData } from "@/lib/reports/guest";
 
 export const dynamic = "force-dynamic";
 
 export default async function MealsPage() {
-  const scope = defaultScope();
-  const [hhs, { data: responses }, { data: invites }, { data: meals }, { data: events }, { data: seats }, { data: tables }] =
-    await Promise.all([
-      households.list(scope),
-      scope.db.from("guest_event_responses").select("guest_id, event_id, attending, meal_option_id, responded_at, responded_via").eq("wedding_id", scope.weddingId),
-      scope.db.from("household_event_invites").select("household_id, event_id").eq("wedding_id", scope.weddingId),
-      scope.db.from("meal_options").select("id, name, is_kids_meal, sort_order, event_id, is_active, name_i18n").eq("wedding_id", scope.weddingId).order("sort_order"),
-      scope.db.from("events").select("id, name, starts_at, venue_name, rsvp_enabled, seating_published_at, sort_order").eq("wedding_id", scope.weddingId).order("sort_order"),
-      scope.db.from("seat_assignments").select("guest_id, event_id, table_id, seat_number").eq("wedding_id", scope.weddingId),
-      scope.db.from("seating_tables").select("id, event_id, name, capacity, shape, pos_x, pos_y").eq("wedding_id", scope.weddingId),
-    ]);
-
-  const guests = hhs.flatMap((h) => h.guests.map((g) => ({ ...g, household: h.display_name })));
-  // Only invite-backed responses feed the counts: a guest whose household was
-  // un-invited from an event keeps their old answer in the database (so
-  // re-inviting restores it), but the caterer must not cook for it.
-  const rs = liveResponses(
-    (responses ?? []) as ResponseRow[],
-    invites ?? [],
-    guests.map((g) => ({ id: g.id, household_id: g.household_id })),
-  );
-  const tableOf = (guestId: string) => {
-    const seat = ((seats ?? []) as SeatAssignmentRow[]).find((s) => s.guest_id === guestId);
-    return seat ? ((tables ?? []) as SeatingTableRow[]).find((t) => t.id === seat.table_id)?.name ?? "—" : "—";
-  };
-
-  const missing = guests.filter((g) =>
-    rs.some((r) => r.guest_id === g.id && r.attending === "yes" && !r.meal_option_id),
-  );
+  const scope = forWedding((await requireAdmin()).weddingId);
+  const { guests, attending, events, meals, seat } = await reportData(scope, "caterer");
+  const missing = [...new Set(attending.filter(r => !r.meal_option_id).map(r => r.guest_id))]
+    .map(id => guests.get(id)!.g);
 
   return (
     <div className="flex flex-col gap-5">
@@ -53,15 +27,15 @@ export default async function MealsPage() {
         </a>
       </div>
 
-      {((events ?? []) as EventRow[]).map((event) => {
-        const eventResponses = rs.filter((r) => r.event_id === event.id && r.attending === "yes");
+      {events.map((event) => {
+        const eventResponses = attending.filter(r => r.event_id === event.id);
         return (
           <div key={event.id} className="rounded-xl border border-hairline p-5">
             <h2 className="text-[14.5px] font-semibold text-ink">
               {event.name} <span className="font-normal text-muted">· {eventResponses.length} attending</span>
             </h2>
             <div className="mt-3 flex flex-col gap-2">
-              {((meals ?? []) as MealOptionRow[]).map((m) => {
+              {meals.map((m) => {
                 const chosen = eventResponses.filter((r) => r.meal_option_id === m.id);
                 if (!chosen.length && m.event_id && m.event_id !== event.id) return null;
                 return (
@@ -78,12 +52,12 @@ export default async function MealsPage() {
                     </summary>
                     <div className="mt-2.5 flex flex-col gap-1 border-t border-[#f1f0ea] pt-2.5">
                       {chosen.map((r) => {
-                        const g = guests.find((x) => x.id === r.guest_id);
+                        const g = guests.get(r.guest_id)?.g;
                         if (!g) return null;
                         return (
                           <div key={r.guest_id} className="flex items-center gap-3 text-[12.5px]">
                             <span className="w-44 font-medium text-ink">{g.first_name} {g.last_name}</span>
-                            <span className="w-24 text-muted">{tableOf(g.id)}</span>
+                            <span className="w-24 text-muted">{seat(r)?.name ?? "—"}</span>
                             <span className="text-rose-deep">
                               {[g.dietary_restrictions, g.allergies].filter(Boolean).join(" · ")}
                             </span>

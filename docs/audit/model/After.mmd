@@ -1,0 +1,30 @@
+---
+title: "Two overlapping changes"
+---
+stateDiagram-v2
+  s0: Sent
+  s1: Two owners
+  s2: One event ready
+  s3: One edit ready
+  s4: Delivered
+  s5: One owner
+  s6: Opened
+  s7: Both events ready
+  s8: Both edits ready
+  s9: One owner, one edit left
+  s10: Opened, delivery pending
+  [*] --> s0
+  [*] --> s1
+  s0 --> s2: check status
+  s1 --> s3: check owner count
+  s2 --> s4: record delivery
+  s2 --> s7: check status
+  s2 --> s6: record open
+  s3 --> s5: demote one owner
+  s3 --> s8: check owner count
+  s7 --> s4: record delivery
+  s7 --> s10: record open
+  s8 --> s9: demote one owner
+  s4 --> s6: record open
+  s9 --> s5: refuse last demotion
+  s10 --> s6: ignore older event

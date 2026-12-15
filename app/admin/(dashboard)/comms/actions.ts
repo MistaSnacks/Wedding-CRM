@@ -2,16 +2,17 @@
 
 import { revalidatePath } from "next/cache";
 import { requireEditor } from "@/lib/admin-auth";
-import { forWedding, type WeddingScope } from "@/lib/data/scope";
+import { DEFAULT_WEDDING_ID, forWedding, type WeddingScope } from "@/lib/data/scope";
 import * as households from "@/lib/data/households";
 import * as comms from "@/lib/data/comms";
 import { sendEmail, invitationHtml, reminderHtml, emailShell } from "@/lib/email/send";
 import { emailStrings, localeOf } from "@/lib/email/strings";
-import { reviewToken, splitRecipients, tokenMatches } from "@/lib/domain/campaign-review";
+import { reviewToken, reviewedId, splitRecipients } from "@/lib/domain/campaign-review";
+import { env } from "@/lib/env";
 import type { CommType } from "@/lib/data/comms";
 import type { HouseholdFilter, HouseholdRow } from "@/lib/types";
 
-export type SendSummary = { sent: number; skippedNoEmail: number };
+export type SendSummary = { sent: number; failed: number };
 
 export type CampaignReview = {
   token: string;
@@ -38,13 +39,26 @@ function parseCompose(formData: FormData): Compose {
   };
 }
 
-async function resolveAudience(scope: WeddingScope, audience: Compose["audience"]): Promise<HouseholdRow[]> {
-  const filter: HouseholdFilter = audience === "not_responded" ? "pending" : (audience as HouseholdFilter);
-  let targets = await households.search(scope, { filter, limit: 1000 });
-  if (audience === "not_responded") {
-    targets = targets.filter((h) => h.rsvp_status === "pending" || h.rsvp_status === "started");
+async function resolveAudience(scope: WeddingScope, c: Compose) {
+  if (c.channel === "email" && scope.weddingId !== DEFAULT_WEDDING_ID) {
+    throw new Error("Public RSVP links are only available for the configured wedding.");
   }
-  return targets;
+  const [targets, eligible] = await Promise.all([
+    c.audience === "not_responded" ? comms.reminderCandidates(scope) : households.search(scope, { filter: c.audience }),
+    comms.eligibleIds(scope),
+  ]);
+  return { targets, ...splitRecipients(targets, h => eligible.has(h.id)) };
+}
+
+function snapshot(scope: WeddingScope, actorId: string, c: Compose, recipients: HouseholdRow[]) {
+  return {
+    weddingId: scope.weddingId, actorId, type: c.type, audience: c.audience,
+    recipients: recipients.map(h => ({ id: h.id, email: h.email, ...renderFor(h, c) })),
+  };
+}
+
+function emailText(value: string) {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
 function renderFor(h: Pick<HouseholdRow, "access_token" | "invite_code" | "preferred_locale">, c: Compose): { subject: string; html: string } {
@@ -58,9 +72,9 @@ function renderFor(h: Pick<HouseholdRow, "access_token" | "invite_code" | "prefe
   return {
     subject: c.customSubject || s.reminderSubject,
     html: emailShell({
-      heading: c.customSubject || "A note from Juliet & Juan",
-      body: c.customBody.replace(/\n/g, "<br/>"),
-      cta: { label: s.reminderCta, url: `${process.env.NEXT_PUBLIC_APP_URL}/rsvp/h/${h.access_token}` },
+      heading: emailText(c.customSubject) || "A note from Juliet & Juan",
+      body: emailText(c.customBody).replace(/\n/g, "<br/>"),
+      cta: { label: s.reminderCta, url: `${env().NEXT_PUBLIC_APP_URL}/rsvp/h/${h.access_token}` },
     }),
   };
 }
@@ -71,16 +85,16 @@ export async function reviewCampaign(formData: FormData): Promise<CampaignReview
   const scope = forWedding(admin.weddingId);
   const c = parseCompose(formData);
 
-  const targets = await resolveAudience(scope, c.audience);
-  const { emailable, skipped } = splitRecipients(targets);
+  const { emailable, skipped } = await resolveAudience(scope, c);
 
+  const review = snapshot(scope, admin.userId, c, emailable);
   const seen = new Set<string>();
   const previews: CampaignReview["previews"] = [];
   for (const h of emailable) {
     const locale = localeOf(h.preferred_locale);
     if (seen.has(locale)) continue;
     seen.add(locale);
-    previews.push({ locale, ...renderFor(h, c) });
+    previews.push({ locale, ...renderFor({ ...h, access_token: "preview", invite_code: "XXXX-XXXX" }, c) });
   }
   // A campaign to zero emailable households still deserves a truthful review.
   if (!previews.length) {
@@ -91,7 +105,7 @@ export async function reviewCampaign(formData: FormData): Promise<CampaignReview
   }
 
   return {
-    token: reviewToken(emailable.length, c.audience, c.type),
+    token: reviewToken(env().SESSION_SECRET, review),
     count: emailable.length,
     skippedNames: skipped.map((h) => h.display_name),
     previews,
@@ -104,45 +118,48 @@ export async function sendTestToMe(formData: FormData): Promise<void> {
   const scope = forWedding(admin.weddingId);
   const c = parseCompose(formData);
 
-  const targets = await resolveAudience(scope, c.audience);
+  const { emailable } = await resolveAudience(scope, c);
   const sample =
-    splitRecipients(targets).emailable[0] ??
+    emailable[0] ??
     ({ access_token: "preview", invite_code: "XXXX-XXXX", preferred_locale: "en" } as HouseholdRow);
-  const { subject, html } = renderFor(sample, c);
-  await sendEmail({ to: admin.email, subject: `[Test] ${subject}`, html });
+  const { subject, html } = renderFor({ ...sample, access_token: "preview", invite_code: "XXXX-XXXX" }, c);
+  const result = await sendEmail({ to: admin.email, subject: `[Test] ${subject}`, html });
+  if (!result.id) throw new Error("The provider did not confirm the test email.");
 }
 
-export async function sendCampaign(formData: FormData): Promise<void> {
+export async function sendCampaign(formData: FormData): Promise<SendSummary> {
   const admin = await requireEditor();
   const scope = forWedding(admin.weddingId);
   const c = parseCompose(formData);
 
-  const targets = await resolveAudience(scope, c.audience);
-  const { emailable } = splitRecipients(targets);
+  const { emailable, targets } = await resolveAudience(scope, c);
 
-  // The send must match what was reviewed — if the audience changed in
-  // between, push the admin back to review rather than surprising them.
-  const token = String(formData.get("review_token") ?? "");
-  if (c.channel === "email" && !tokenMatches(token, emailable.length, c.audience, c.type)) {
-    throw new Error("This list changed since you reviewed it — please review the campaign again.");
+  const review = snapshot(scope, admin.userId, c, emailable);
+  const id = reviewedId(env().SESSION_SECRET, String(formData.get("review_token") ?? ""), review);
+  if (c.channel === "email" && (!id || !emailable.length)) {
+    throw new Error("The message or recipients changed. Review the campaign again.");
   }
 
   const comm = await comms.create(scope, {
+    id: c.channel === "email" ? id! : undefined,
     type: c.type,
     channel: c.channel,
     subject: c.customSubject || undefined,
     audienceFilter: { audience: c.audience },
     sentBy: admin.userId,
-    householdIds: targets.map((h) => h.id),
+    recipients: c.channel === "email" ? emailable : targets,
   });
 
+  const counts = { sent: 0, failed: 0 };
   if (c.channel === "email") {
-    for (const h of emailable) {
-      const { subject, html } = renderFor(h, c);
-      const { id } = await sendEmail({ to: h.email!, subject, html });
-      if (id) await comms.setRecipientMessageId(scope, comm.id, h.id, id);
+    for (const message of review.recipients) {
+      const { id: messageId } = await sendEmail({ to: message.email!, subject: message.subject, html: message.html })
+        .catch(() => ({ id: null }));
+      await comms.setRecipientMessageId(scope, comm.id, message.id, messageId);
+      if (messageId) counts.sent++;
+      else counts.failed++;
     }
   }
-
   revalidatePath("/admin/comms");
+  return counts;
 }

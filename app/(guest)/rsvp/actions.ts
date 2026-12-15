@@ -49,7 +49,7 @@ export async function findParty(_prev: FindPartyResult | null, formData: FormDat
   if (tries.length === 0) return { status: "too_short" };
 
   const scope = defaultScope();
-  const all = await households.list(scope);
+  const all = await households.entryList(scope);
 
   let last: FindPartyResult = { status: "none" };
   for (const q of tries) {

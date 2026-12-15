@@ -27,8 +27,8 @@ export type CsvMapping = {
 };
 
 export type ImportContext = {
-  events: Array<{ id: string; name: string }>;
-  mealOptions: Array<{ id: string; name: string }>;
+  events: Array<{ id: string; name: string; visibility?: "all" | "invited_only" }>;
+  mealOptions: Array<{ id: string; name: string; event_id?: string | null }>;
 };
 
 export type MailingAddress = {

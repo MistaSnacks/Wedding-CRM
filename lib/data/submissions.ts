@@ -1,3 +1,5 @@
+import { readAll } from "./query";
+import { invalidateCache } from "@/lib/limiter";
 import type { WeddingScope } from "./scope";
 import type { SheetSubmissionRow, SheetSubmissionStatus } from "@/lib/types";
 
@@ -10,38 +12,12 @@ export type NewSubmission = {
   receivedAt: string | null;
 };
 
-/**
- * Insert the rows we have not seen before and leave every existing row exactly
- * as it is — including its status. This is what makes re-running the job safe:
- * a cron double-fire changes nothing, and a resolved submission never reopens.
- *
- * Returns how many rows were newly inserted.
- */
+/** A changed answer under the same key returns to human review with a history. */
 export async function upsertMany(scope: WeddingScope, rows: NewSubmission[]): Promise<number> {
   if (!rows.length) return 0;
-
-  const { data: existing, error: readErr } = await scope.db
-    .from("sheet_submissions")
-    .select("row_key")
-    .eq("wedding_id", scope.weddingId)
-    .eq("source", "save_the_date");
-  if (readErr) throw new Error(readErr.message);
-
-  const seen = new Set((existing ?? []).map((r) => r.row_key as string));
-  const fresh = rows.filter((r) => !seen.has(r.rowKey));
-  if (!fresh.length) return 0;
-
-  const { error } = await scope.db.from("sheet_submissions").insert(
-    fresh.map((r) => ({
-      wedding_id: scope.weddingId,
-      source: "save_the_date" as const,
-      row_key: r.rowKey,
-      raw: r.raw,
-      received_at: r.receivedAt,
-    })),
-  );
+  const { data, error } = await scope.db.rpc("ingest_sheet_rows", { p_wedding: scope.weddingId, p_rows: rows });
   if (error) throw new Error(error.message);
-  return fresh.length;
+  return data;
 }
 
 /**
@@ -53,42 +29,20 @@ export async function upsertMany(scope: WeddingScope, rows: NewSubmission[]): Pr
  */
 export async function listKeys(
   scope: WeddingScope,
-): Promise<Map<string, { id: string; status: SheetSubmissionStatus; everResolved: boolean }>> {
-  const { data, error } = await scope.db
-    .from("sheet_submissions")
-    .select("id, row_key, status, resolved_at")
-    .eq("wedding_id", scope.weddingId)
-    .eq("source", "save_the_date");
-  if (error) throw new Error(error.message);
-  return new Map(
-    (data ?? []).map((r) => [
-      r.row_key as string,
-      { id: r.id as string, status: r.status as SheetSubmissionStatus, everResolved: r.resolved_at !== null },
-    ]),
+) {
+  const rows = await readAll<Pick<SheetSubmissionRow, "id" | "row_key" | "status" | "resolved_at" | "raw">>(
+    () => scope.db.from("sheet_submissions").select("id,row_key,status,resolved_at,raw")
+      .eq("wedding_id", scope.weddingId).eq("source", "save_the_date").order("id"),
   );
+  return new Map(rows.map(r => [r.row_key, {
+    id: r.id, status: r.status, everResolved: r.resolved_at !== null, raw: r.raw,
+  }]));
 }
 
-export async function countAll(scope: WeddingScope): Promise<number> {
-  const { count, error } = await scope.db
-    .from("sheet_submissions")
-    .select("*", { count: "exact", head: true })
-    .eq("wedding_id", scope.weddingId);
-  if (error) throw new Error(error.message);
-  return count ?? 0;
-}
-
-export async function listByStatus(
-  scope: WeddingScope,
-  status: SheetSubmissionStatus,
-): Promise<SheetSubmissionRow[]> {
-  const { data, error } = await scope.db
-    .from("sheet_submissions")
-    .select(COLUMNS)
-    .eq("wedding_id", scope.weddingId)
-    .eq("status", status)
-    .order("received_at", { ascending: true, nullsFirst: false });
-  if (error) throw new Error(error.message);
-  return (data ?? []) as SheetSubmissionRow[];
+export function listByStatus(scope: WeddingScope, status: SheetSubmissionStatus) {
+  return readAll<SheetSubmissionRow>(() => scope.db.from("sheet_submissions").select(COLUMNS)
+    .eq("wedding_id", scope.weddingId).eq("status", status)
+    .order("received_at", { ascending: true, nullsFirst: false }).order("id"));
 }
 
 /** Resolved items that wrote something — the reversible activity list. */
@@ -115,42 +69,17 @@ export async function byId(scope: WeddingScope, id: string): Promise<SheetSubmis
   return (data as SheetSubmissionRow) ?? null;
 }
 
-export async function markResolved(
-  scope: WeddingScope,
-  id: string,
-  patch: {
-    status: SheetSubmissionStatus;
-    householdId?: string | null;
-    applied?: Record<string, { from: unknown; to: unknown }> | null;
-    resolvedBy?: string | null;
-  },
-): Promise<void> {
-  const { error } = await scope.db
-    .from("sheet_submissions")
-    .update({
-      status: patch.status,
-      household_id: patch.householdId ?? null,
-      applied: patch.applied ?? null,
-      resolved_by: patch.resolvedBy ?? null,
-      resolved_at: new Date().toISOString(),
-    })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id);
+/** Check the reviewed version, edit the household and store undo data in one transaction. */
+export async function decide(scope: WeddingScope, row: Pick<SheetSubmissionRow, "id" | "resolved_at" | "raw">,
+  action: "match" | "create" | "undo" | "ignore" | "auto", actorId?: string,
+  options: { householdId?: string; applied?: SheetSubmissionRow["applied"]; create?: Record<string, unknown> } = {},
+): Promise<boolean> {
+  const { data, error } = await scope.db.rpc("decide_sheet_row", {
+    p_wedding: scope.weddingId, p_id: row.id, p_version: row.resolved_at, p_raw: row.raw,
+    p_household: options.householdId ?? null, p_action: action, p_applied: options.applied ?? {},
+    p_actor: actorId ?? null, p_new: options.create ?? null,
+  });
   if (error) throw new Error(error.message);
-}
-
-/**
- * Undo returns an item to the inbox so the decision can be made again.
- *
- * `resolved_at` is deliberately left set. It is the record that a human has
- * already ruled on this row, which stops the next sync from re-applying the
- * very decision they just reversed.
- */
-export async function reopen(scope: WeddingScope, id: string): Promise<void> {
-  const { error } = await scope.db
-    .from("sheet_submissions")
-    .update({ status: "pending", household_id: null, applied: null })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id);
-  if (error) throw new Error(error.message);
+  if (data) invalidateCache(`metrics:${scope.weddingId}`);
+  return data === true;
 }

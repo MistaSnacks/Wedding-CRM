@@ -1,5 +1,5 @@
 import { requireAdmin } from "@/lib/admin-auth";
-import { defaultScope } from "@/lib/data/scope";
+import { forWedding } from "@/lib/data/scope";
 import * as budget from "@/lib/data/budget";
 import { calendarDayIn } from "@/lib/format/wedding-date";
 import { formatMoney } from "@/lib/format/money";
@@ -34,7 +34,7 @@ export const dynamic = "force-dynamic";
  */
 export default async function BudgetPage() {
   const admin = await requireAdmin();
-  const scope = defaultScope();
+  const scope = forWedding(admin.weddingId);
   const now = new Date();
 
   const { data: weddingRow } = await scope.db

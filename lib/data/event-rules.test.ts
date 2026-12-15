@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { deletionImpact, inviteDiff, liveResponses, validateEvent } from "./event-rules";
-import type { EventInviteFact, EventResponseFact } from "./event-rules";
+import { inviteDiff, liveResponses, validateEvent } from "./event-rules";
+import { deletionImpact, type EventResponseFact } from "@/lib/testing/event-impact";
+import type { EventInviteFact } from "./event-rules";
 
 const EVENT = "ev-target";
 const OTHER = "ev-other";

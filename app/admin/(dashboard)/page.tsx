@@ -1,5 +1,6 @@
+import { requireAdmin } from "@/lib/admin-auth";
 import Link from "next/link";
-import { defaultScope } from "@/lib/data/scope";
+import { forWedding } from "@/lib/data/scope";
 import * as metrics from "@/lib/data/metrics";
 import * as activity from "@/lib/data/activity";
 import * as comms from "@/lib/data/comms";
@@ -9,21 +10,22 @@ import { RecentFeed } from "@/components/admin/RecentFeed";
 export const dynamic = "force-dynamic";
 
 export default async function AdminOverviewPage() {
-  const scope = defaultScope();
+  const scope = forWedding((await requireAdmin()).weddingId);
   const [m, recent, needReminder] = await Promise.all([
     metrics.overview(scope),
     activity.recentGuestActivity(scope, 8),
-    comms.needsReminder(scope),
+    comms.reminderCount(scope),
   ]);
 
   // Resolve household names for the feed
   const ids = [...new Set(recent.map((r) => r.household_id).filter(Boolean))] as string[];
   const names: Record<string, string> = {};
   if (ids.length) {
-    const { data } = await scope.db.from("households").select("id, display_name").in("id", ids);
+    const { data } = await scope.db.from("households").select("id, display_name").eq("wedding_id", scope.weddingId).in("id", ids);
     for (const h of data ?? []) names[h.id] = h.display_name;
   }
 
+  const maxMeals = Math.max(1, ...m.mealCounts.map((x) => x.count));
   return (
     <div className="flex flex-col gap-6 max-md:gap-4">
       <div className="flex items-center gap-4 max-md:flex-wrap max-md:gap-2">
@@ -43,7 +45,7 @@ export default async function AdminOverviewPage() {
           href="/admin/comms"
           className="rounded-lg bg-olive-deep px-4 py-2.5 text-[13.5px] font-semibold text-cream transition-all duration-200 hover:-translate-y-px hover:bg-rose hover:shadow-[0_8px_18px_rgba(177,117,101,0.35)] active:scale-[0.97] motion-reduce:transition-none"
         >
-          Send reminders ({needReminder.length})
+          Send reminders ({needReminder})
         </Link>
       </div>
 
@@ -69,14 +71,13 @@ export default async function AdminOverviewPage() {
           </div>
           <div className="mt-3.5 flex flex-col gap-3.5">
             {m.mealCounts.map((meal) => {
-              const max = Math.max(1, ...m.mealCounts.map((x) => x.count));
               return (
                 <div key={meal.name} className="flex items-center gap-3">
                   <span className="w-[82px] flex-shrink-0 text-[13px] font-medium text-ink">{meal.name}</span>
                   <span className="h-1.5 flex-1 rounded-full bg-[#f0efe3]">
                     <span
                       className="block h-1.5 rounded-full bg-olive transition-[width] duration-700"
-                      style={{ width: `${(meal.count / max) * 100}%` }}
+                      style={{ width: `${(meal.count / maxMeals) * 100}%` }}
                     />
                   </span>
                   <span className="w-7 flex-shrink-0 text-right text-[13px] font-semibold text-ink">{meal.count}</span>

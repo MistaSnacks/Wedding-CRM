@@ -1,76 +1,56 @@
 "use server";
 
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { revalidatePath } from "next/cache";
-import { unstable_rethrow } from "next/navigation";
 import { requireEditor } from "@/lib/admin-auth";
 import { forWedding } from "@/lib/data/scope";
-import * as importsData from "@/lib/data/imports";
-import { validateCsv, type CsvMapping, type RowError } from "@/lib/csv";
+import { commitHouseholds, loadImportContext } from "@/lib/data/imports";
+import { validateCsv, type CsvMapping, type ImportContext, type RowError } from "@/lib/csv";
 
-export type ValidateResult =
-  | { ok: true; runId: string; households: number; guests: number; errors: RowError[]; warnings: RowError[] }
-  | { ok: false; errors: RowError[]; warnings: RowError[] };
-
-export type CommitResult =
-  | { ok: true; households: number; guests: number }
+type CommitResult =
+  | { ok: true; households: number; guests: number; replayed: boolean }
   | { ok: false; errors: RowError[] };
 
-/** Dry run: persists an `imports` row with status 'validated', writes no domain data. */
-export async function validateCsvImport(
+// Match the existing release's fingerprint, including nested mappings. CSV
+// column order and file name can change without changing the import.
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value).filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return "{" + entries.map(([k, v]) => JSON.stringify(k) + ":" + canonical(v)).join(",") + "}";
+  }
+  return JSON.stringify(value);
+}
+
+/** One upload and one server validation. No client-supplied run id can be
+ * paired with other rows between a successful dry run and the commit. */
+export async function commitCsvImport(
   filename: string,
   rows: Record<string, string>[],
   mapping: CsvMapping,
-): Promise<ValidateResult> {
-  const admin = await requireEditor();
-  const scope = forWedding(admin.weddingId);
-  const context = await importsData.loadImportContext(scope);
-  const validation = validateCsv(rows, mapping, context);
-  // Partial import: a bad row is dropped by the engine before grouping, so the
-  // households that survive are complete and valid on their own. Blocking the
-  // whole file on them made twelve missing last names hold 246 guests hostage.
-  // We only refuse when there is genuinely nothing to import — no name columns
-  // mapped, or every row unusable.
-  if (validation.households.length === 0) {
-    return { ok: false, errors: validation.errors, warnings: validation.warnings };
-  }
-  const stats = {
-    households: validation.households.length,
-    guests: validation.households.reduce((n, h) => n + h.guests.length, 0),
-  };
-  const run = await importsData.createRun(scope, filename, "validated", stats);
-  return { ok: true, runId: run.id, ...stats, errors: validation.errors, warnings: validation.warnings };
-}
-
-/** Commits a previously validated run. Re-validates server-side against the same context. */
-export async function commitCsvImport(
-  runId: string,
-  rows: Record<string, string>[],
-  mapping: CsvMapping,
+  reviewed: ImportContext,
 ): Promise<CommitResult> {
   const admin = await requireEditor();
   const scope = forWedding(admin.weddingId);
-  const context = await importsData.loadImportContext(scope);
-
-  const validation = validateCsv(rows, mapping, context);
-  // Same partial-import gate as the dry run above: commit the valid households
-  // and leave the unusable rows behind. Only a file with nothing importable in
-  // it fails outright.
-  if (validation.households.length === 0) {
-    await importsData.finishRun(scope, runId, "failed", null, { errors: validation.errors });
-    return { ok: false, errors: validation.errors };
+  const context = await loadImportContext(scope);
+  if (!isDeepStrictEqual(context, reviewed) ||
+      mapping.events?.some(({ eventId }) => !context.events.some((e) => e.id === eventId))) {
+    return { ok: false, errors: [{ line: 0, message: "Events or meals changed. Reload this page and review the file again." }] };
   }
 
-  try {
-    const result = await importsData.commitHouseholds(scope, runId, validation.households, admin.userId);
-    revalidatePath("/admin/guests");
-    return { ok: true, ...result };
-  } catch (e) {
-    // `requireEditor()` is above the try, so its redirect already escapes —
-    // but this catch-all turns anything thrown into a message, and Next
-    // signals redirect()/notFound() by throwing. Let those through.
-    unstable_rethrow(e);
-    const message = e instanceof Error ? e.message : "unknown error";
-    await importsData.finishRun(scope, runId, "failed", null, { message });
-    return { ok: false, errors: [{ line: 0, message }] };
+  const { households, errors } = validateCsv(rows, mapping, context);
+  if (!households.length) {
+    return { ok: false, errors: errors.length ? errors : [{ line: 0, message: "No guests to import." }] };
   }
+
+  const fingerprint = createHash("sha256").update(canonical({ rows, mapping })).digest("hex");
+  const result = await commitHouseholds(scope, filename, fingerprint, households, admin.userId);
+  if (!result) {
+    return { ok: false, errors: [{ line: 0, message: "The guest list could not be saved. Try again." }] };
+  }
+  revalidatePath("/admin/guests");
+  revalidatePath("/admin");
+  return { ok: true, ...result };
 }

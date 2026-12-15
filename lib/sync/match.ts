@@ -5,7 +5,7 @@
  * network. The scoring below was validated against all 72 real responses.
  *
  * The governing rule: **only identity auto-applies.** An exact normalized email
- * match is identity. A name match — at any score, including 1.0 — is a
+ * match to a single household is identity. A name match — at any score, including 1.0 — is a
  * similarity, and similarity goes to a human. Surnames change on marriage in
  * ways no algorithm recovers (`Amadeo Guiao`→`Amadeo Cruz`,
  * `Christine Dinh`→`Christine Le` are both real), so a matcher confident enough
@@ -193,22 +193,36 @@ export function scoreCandidates(
   return scored.slice(0, MAX_CANDIDATES);
 }
 
+/** Index once per sync. Two guests can share a contact, but two households
+ * with the same contact need a human decision, regardless of row order. */
+export function autoMatchByEmail(pool: MatchCandidateInput[]) {
+  const byEmail = new Map<string, MatchCandidateInput | null>();
+  for (const guest of pool) {
+    const key = normalizeEmail(guest.householdEmail);
+    if (!key) continue;
+    const existing = byEmail.get(key);
+    if (existing === undefined) byEmail.set(key, guest);
+    else if (existing?.householdId !== guest.householdId) byEmail.set(key, null);
+  }
+  return (address: string): Extract<Classification, { bucket: "auto_email" }> | null => {
+    const email = normalizeEmail(address);
+    const identity = byEmail.get(email);
+    return identity ? {
+      bucket: "auto_email",
+      householdId: identity.householdId,
+      reason: `${email} already belongs to ${identity.householdName}`,
+    } : null;
+  };
+}
+
 export function classify(
   submission: MatchSubmission,
-  candidates: ScoredCandidate[],
   pool: MatchCandidateInput[],
+  match = autoMatchByEmail(pool),
 ): Classification {
-  const email = normalizeEmail(submission.email);
-  if (email) {
-    const identity = pool.find((c) => normalizeEmail(c.householdEmail) === email);
-    if (identity) {
-      return {
-        bucket: "auto_email",
-        householdId: identity.householdId,
-        reason: `${email} already belongs to ${identity.householdName}`,
-      };
-    }
-  }
+  const identity = match(submission.email);
+  if (identity) return identity;
+  const candidates = scoreCandidates(submission, pool);
   if (!candidates.length) return { bucket: "no_match" };
   return { bucket: "review", candidates, multiPerson: isMultiPerson(submission) };
 }

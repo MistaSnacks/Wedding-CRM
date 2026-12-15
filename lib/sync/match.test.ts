@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classify, normalizeName, scoreCandidates, type MatchCandidateInput, type MatchSubmission } from "./match";
+import { autoMatchByEmail, classify, normalizeName, scoreCandidates, type MatchCandidateInput, type MatchSubmission } from "./match";
 
 const sub = (first: string, last: string, over: Partial<MatchSubmission> = {}): MatchSubmission => ({
   first,
@@ -88,12 +88,23 @@ describe("scoreCandidates", () => {
 });
 
 describe("classify", () => {
+  it("uses a household contact once and keeps an ambiguous contact in review in either order", () => {
+    const a = guest("One", "Guest", "A", { householdEmail: " TEST@example.org" });
+    const b = guest("Two", "Guest", "B", { householdEmail: "test@example.org " });
+    const s = sub("One", "Guest", { email: "test@example.org" });
+    expect(autoMatchByEmail([a, a])(s.email)?.householdId).toBe(a.householdId);
+    for (const pool of [[a, b, a], [b, a, b]]) {
+      expect(autoMatchByEmail(pool)(s.email)).toBeNull();
+      expect(classify(s, pool).bucket).toBe("review");
+    }
+  });
+
   it("auto-applies only on an exact email match", () => {
     const withEmail = MASTER.map((g) =>
       g.householdName === "Amadeo Cruz & Rose" ? { ...g, householdEmail: "Amadeo@Example.com " } : g,
     );
     const s = sub("Amadeo", "Guiao", { email: "amadeo@example.com" });
-    const c = classify(s, scoreCandidates(s, withEmail), withEmail);
+    const c = classify(s, withEmail);
     expect(c.bucket).toBe("auto_email");
   });
 
@@ -102,31 +113,31 @@ describe("classify", () => {
   // address onto a household.
   it("must NOT auto-match Amadeo Guiao to Amadeo Cruz", () => {
     const s = sub("Amadeo", "Guiao", { email: "amadeoguiao@gmail.com" });
-    expect(classify(s, scoreCandidates(s, MASTER), MASTER).bucket).not.toBe("auto_email");
+    expect(classify(s, MASTER).bucket).not.toBe("auto_email");
   });
 
   it("must NOT auto-match Christine Dinh to Christine Le", () => {
     const s = sub("Christine", "Dinh", { email: "christine.p.dinh@gmail.com" });
-    expect(classify(s, scoreCandidates(s, MASTER), MASTER).bucket).not.toBe("auto_email");
+    expect(classify(s, MASTER).bucket).not.toBe("auto_email");
   });
 
   it("sends a perfect name match to review anyway", () => {
     const s = sub("Alison", "Aw");
-    const c = classify(s, scoreCandidates(s, MASTER), MASTER);
+    const c = classify(s, MASTER);
     expect(c.bucket).toBe("review");
     if (c.bucket === "review") expect(c.candidates[0].householdName).toContain("Aw-Irwin");
   });
 
   it("flags a multi-person row instead of splitting it", () => {
     const s = sub("Julie & Joseph", "Nguyen-Tinsley");
-    const c = classify(s, scoreCandidates(s, MASTER), MASTER);
+    const c = classify(s, MASTER);
     expect(c.bucket).toBe("review");
     if (c.bucket === "review") expect(c.multiPerson).toBe(true);
   });
 
   it("treats a slash-separated row as multi-person too", () => {
     const s = sub("Chelsea / Max", "Djenohan");
-    const c = classify(s, scoreCandidates(s, MASTER), MASTER);
+    const c = classify(s, MASTER);
     if (c.bucket === "review") expect(c.multiPerson).toBe(true);
   });
 
@@ -136,7 +147,7 @@ describe("classify", () => {
       guest("Linh", "Phan", "Linh Phan & Duc Phan"),
     ];
     const s = sub("Linh", "Pham");
-    const c = classify(s, scoreCandidates(s, pair), pair);
+    const c = classify(s, pair);
     expect(c.bucket).toBe("review");
     if (c.bucket === "review") {
       expect(c.candidates[0].reasons.some((r) => /another household/i.test(r))).toBe(true);
@@ -145,7 +156,7 @@ describe("classify", () => {
 
   it("reports no match when nobody is close", () => {
     const s = sub("Brigitte", "Fabre");
-    expect(classify(s, scoreCandidates(s, MASTER), MASTER).bucket).toBe("no_match");
+    expect(classify(s, MASTER).bucket).toBe("no_match");
   });
 
   it("normalizes Vietnamese and Spanish names without mangling them", () => {

@@ -2,7 +2,6 @@
 
 import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { matchesGuestQuery } from "@/lib/search/guest-query";
 import { ConfirmButton } from "@/components/admin/ConfirmButton";
 import { deleteHousehold } from "@/app/admin/(dashboard)/guests/actions";
@@ -34,7 +33,6 @@ export function GuestList(props: {
   filter: string;
   canDelete: boolean;
 }) {
-  const router = useRouter();
   const [query, setQuery] = useState(props.initialQuery);
   const urlTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -93,7 +91,9 @@ export function GuestList(props: {
                   </Link>
                 </td>
                 <td className="px-4 py-3.5 text-[13px] text-[#4a5147]">
-                  {h.guests.map((g) => `${g.first_name} ${g.last_name}`).join(", ") || "—"}
+                  {h.guests.map((g) => `${g.first_name} ${g.last_name}`).join(", ") || (
+                    <Link className="font-medium text-rose-deep underline" href={`/admin/guests/${h.id}`}>Missing guests · RSVP blocked</Link>
+                  )}
                 </td>
                 <td className="px-4 py-3.5 text-[13px] text-[#4a5147]">{h.email ?? "—"}</td>
                 <td className="px-4 py-3.5 text-[13px] text-[#4a5147]">
@@ -137,7 +137,7 @@ export function GuestList(props: {
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[14px] font-semibold text-ink">{h.display_name}</span>
               <span className="mt-0.5 block truncate text-[12.5px] text-[#4a5147]">
-                {h.guests.map((g) => `${g.first_name} ${g.last_name}`).join(", ") || "No guests yet"}
+                {h.guests.map((g) => `${g.first_name} ${g.last_name}`).join(", ") || "Missing guests · RSVP blocked"}
               </span>
             </span>
             <span className={`shrink-0 rounded-full px-2.5 py-1 text-[10.5px] font-semibold tracking-[0.05em] uppercase ${STATUS_BADGE[h.rsvp_status]}`}>

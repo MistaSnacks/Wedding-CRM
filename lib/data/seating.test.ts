@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import fc from "fast-check";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import type { WeddingScope } from "./scope";
 import { cache } from "@/lib/limiter";
 import { assign, deleteTable, guestTable, unassign, upsertTable } from "./seating";
@@ -144,6 +145,26 @@ beforeEach(() => {
 });
 
 describe("assign — cross-wedding ids", () => {
+  it("isolates the chart and its cached metrics across a sequence of scoped edits", async () => {
+    const edit = fc.record({ foreign: fc.boolean(), capacity: fc.integer({ min: 1, max: 30 }) });
+    await fc.assert(fc.asyncProperty(fc.array(edit, { minLength: 1 }), async (edits) => {
+      const other = store.seating_tables.find((t) => t.id === "table-theirs")!;
+      const before = { ...other };
+      for (const { foreign, capacity } of edits) {
+        const key = `metrics:${OURS}:overview`;
+        const snapshot = await cache(key, 60, async () => Symbol());
+        const write = upsertTable(scope, {
+          id: foreign ? "table-theirs" : "table-ours", eventId: "event-ours", name: "Updated", capacity,
+        });
+        if (foreign) await expect(write).rejects.toThrow(/table not found/i);
+        else expect((await write).capacity).toBe(capacity);
+        const after = await cache(key, 60, async () => Symbol());
+        expect(after === snapshot).toBe(foreign);
+        expect(other).toEqual(before);
+      }
+    }), { numRuns: 20 });
+  });
+
   it("refuses a tableId from another wedding instead of seating into their chart", async () => {
     await expect(assign(scope, "guest-ours", "event-theirs", "table-theirs")).rejects.toThrow(
       /table not found in this wedding/i,
@@ -224,21 +245,18 @@ describe("deleteTable", () => {
   });
 });
 
-describe("guestTable — cross-wedding reads", () => {
-  it("shows nothing for an event belonging to another wedding, published or not", async () => {
-    expect(await guestTable(scope, "guest-ours", "event-theirs")).toBeNull();
+describe("guestTable", () => {
+  it("passes all three keys to the publication and attendance check", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: null, error: null });
+    expect(await guestTable({ ...scope, db: { rpc } as unknown as WeddingScope["db"] }, "g", "e")).toBeNull();
+    expect(rpc).toHaveBeenCalledWith("guest_table_info", {
+      p_wedding_id: OURS, p_guest_id: "g", p_event_id: "e",
+    });
   });
 
-  it("never lists a tablemate from another wedding at a colliding table id", async () => {
-    store.seat_assignments.push(
-      { guest_id: "guest-ours", event_id: "event-ours", table_id: "table-ours", wedding_id: OURS },
-      // Same table id, different wedding: only a wedding_id filter keeps this out.
-      { guest_id: "guest-theirs", event_id: "event-ours", table_id: "table-ours", wedding_id: THEIRS },
-    );
-    const result = await guestTable(scope, "guest-ours", "event-ours");
-    expect(result).not.toBeNull();
-    expect(result?.tableName).toBe("Table 1");
-    expect(result?.mates).toHaveLength(0);
+  it("reports a failed read separately from an unpublished chart", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: null, error: { message: "read failed" } });
+    await expect(guestTable({ ...scope, db: { rpc } as unknown as WeddingScope["db"] }, "g", "e")).rejects.toThrow("read failed");
   });
 });
 

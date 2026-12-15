@@ -28,6 +28,7 @@ const PRESETS = [
 const EVERYONE_BY_DEFAULT = new Set<string>(["Ceremony", "Reception"]);
 
 export type EventFormInitial = {
+  revision: number | null;
   name: string;
   date: string;
   time: string;
@@ -57,6 +58,8 @@ export function EventForm({
     saveEvent.bind(null, eventId),
     { ok: false },
   );
+  // A page refresh must not attach a new revision to an old draft.
+  const [revision] = useState(initial.revision);
   const [name, setName] = useState(initial.name);
   const [everyone, setEveryone] = useState(initial.everyone);
   const [rsvp, setRsvp] = useState(initial.rsvpEnabled);
@@ -78,6 +81,7 @@ export function EventForm({
 
   return (
     <form action={formAction} className="flex max-w-[46rem] flex-col gap-6 px-5 py-6 sm:px-7">
+      {revision !== null && <input type="hidden" name="revision" value={revision} />}
       <Question label="What is it?" error={state.fieldErrors?.name}>
         <input
           name="name"
@@ -183,6 +187,10 @@ export function EventForm({
           />
         </div>
       </Question>
+
+      {isNew && everyone && rsvp && (
+        <p className="text-sm text-[#5c6151]">This will reopen completed RSVPs for the new event. No email will be sent.</p>
+      )}
 
       <Question label="Collect RSVPs for this?">
         <div className="flex flex-wrap gap-2">

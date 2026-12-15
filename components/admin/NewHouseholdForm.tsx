@@ -1,11 +1,12 @@
 import { createHousehold } from "@/app/admin/(dashboard)/guests/actions";
 
-export function NewHouseholdForm() {
+export function NewHouseholdForm({ missingGuests }: { missingGuests?: boolean }) {
   return (
     <form
       action={createHousehold}
       className="flex flex-col gap-3 rounded-xl border border-hairline bg-paper p-5"
     >
+      <input type="hidden" name="operation_id" value={crypto.randomUUID()} />
       <h2 className="text-[14.5px] font-semibold text-ink">New household</h2>
       <div className="flex gap-2">
         <input name="display_name" required placeholder="Display name (e.g. The Smith Family)" className="flex-1 rounded-lg border border-[#dddbd0] bg-white px-3.5 py-2.5 text-[13.5px] outline-none focus:border-olive" />
@@ -30,10 +31,16 @@ export function NewHouseholdForm() {
           <input name="plus_one_slots" type="number" min={0} defaultValue={0} className="w-16 rounded-lg border border-[#dddbd0] bg-white px-2 py-2 text-center text-[13.5px]" />
         </label>
       </div>
+      <label htmlFor="guest_names" className="text-[13px] font-medium text-ink">
+        Guest names (required) · Enter one name per line, including the primary guest.
+      </label>
+      {missingGuests && <p role="alert" className="text-sm text-rose-deep">Enter at least one guest name.</p>}
       <textarea
+        id="guest_names"
+        required
         name="guest_names"
         rows={3}
-        placeholder={"Guest names, one per line:\nJohn Smith\nSarah Smith"}
+        placeholder={"John Smith\nSarah Smith"}
         className="rounded-lg border border-[#dddbd0] bg-white px-3.5 py-2.5 text-[13.5px] outline-none focus:border-olive"
       />
       <div className="flex justify-end gap-2">

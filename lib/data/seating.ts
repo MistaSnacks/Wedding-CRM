@@ -181,6 +181,15 @@ export async function assign(
   });
 }
 
+export async function assignGroup(scope: WeddingScope, guestIds: string[], eventId: string, tableId: string, actorId: string) {
+  const { error } = await scope.db.rpc("assign_seating_group", {
+    p_wedding_id: scope.weddingId, p_guest_ids: [...new Set(guestIds)],
+    p_event_id: eventId, p_table_id: tableId, p_actor_id: actorId,
+  });
+  if (error) throw new Error(error.message);
+  invalidateMetrics(scope);
+}
+
 export async function unassign(scope: WeddingScope, guestId: string, eventId: string): Promise<void> {
   const { error } = await scope.db
     .from("seat_assignments")
@@ -192,63 +201,22 @@ export async function unassign(scope: WeddingScope, guestId: string, eventId: st
   invalidateMetrics(scope);
 }
 
-export async function setPublished(scope: WeddingScope, eventId: string, published: boolean): Promise<void> {
-  const { error } = await scope.db
-    .from("events")
-    .update({ seating_published_at: published ? new Date().toISOString() : null })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", eventId);
-  if (error) throw new Error(error.message);
-  await activity.log(scope, {
-    actorType: "admin",
-    action: published ? "seating.published" : "seating.unpublished",
-    payload: { eventId },
+export async function setPublished(scope: WeddingScope, eventId: string, published: boolean, actorId: string): Promise<void> {
+  const { error } = await scope.db.rpc("publish_seating", {
+    p_wedding_id: scope.weddingId, p_event_id: eventId, p_published: published, p_actor_id: actorId,
   });
+  if (error) throw new Error(error.message);
 }
 
-/** Guest-facing: the table + tablemates for one guest at one event (only if published). */
+/** Check publication and live attendance for the guest and tablemates in one snapshot. */
 export async function guestTable(
   scope: WeddingScope,
   guestId: string,
   eventId: string,
 ): Promise<{ tableName: string; mates: Array<{ first_name: string; last_name: string }> } | null> {
-  const { data: event } = await scope.db
-    .from("events")
-    .select("seating_published_at")
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", eventId)
-    .maybeSingle();
-  if (!event?.seating_published_at) return null;
-
-  const { data: seat } = await scope.db
-    .from("seat_assignments")
-    .select("table_id")
-    .eq("wedding_id", scope.weddingId)
-    .eq("guest_id", guestId)
-    .eq("event_id", eventId)
-    .maybeSingle();
-  if (!seat) return null;
-
-  const [{ data: table }, { data: mates }] = await Promise.all([
-    scope.db
-      .from("seating_tables")
-      .select("name")
-      .eq("wedding_id", scope.weddingId)
-      .eq("id", seat.table_id)
-      .maybeSingle(),
-    scope.db
-      .from("seat_assignments")
-      .select("guest_id, guests(first_name, last_name)")
-      .eq("wedding_id", scope.weddingId)
-      .eq("table_id", seat.table_id)
-      .eq("event_id", eventId)
-      .neq("guest_id", guestId),
-  ]);
-
-  return {
-    tableName: table?.name ?? "",
-    mates: ((mates ?? []) as unknown as Array<{ guests: { first_name: string; last_name: string } }>).map(
-      (m) => m.guests,
-    ),
-  };
+  const { data, error } = await scope.db.rpc("guest_table_info", {
+    p_wedding_id: scope.weddingId, p_guest_id: guestId, p_event_id: eventId,
+  });
+  if (error) throw new Error(error.message);
+  return data;
 }

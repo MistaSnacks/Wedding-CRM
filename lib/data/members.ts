@@ -1,5 +1,4 @@
 import type { WeddingScope } from "./scope";
-import * as activity from "./activity";
 
 export type MemberRole = "owner" | "editor" | "viewer";
 
@@ -45,26 +44,6 @@ export async function list(scope: WeddingScope): Promise<Member[]> {
   }));
 }
 
-async function ownerCount(scope: WeddingScope): Promise<number> {
-  const { count, error } = await scope.db
-    .from("wedding_members")
-    .select("user_id", { count: "exact", head: true })
-    .eq("wedding_id", scope.weddingId)
-    .eq("role", "owner");
-  if (error) throw new Error(error.message);
-  return count ?? 0;
-}
-
-async function roleOf(scope: WeddingScope, userId: string): Promise<MemberRole | null> {
-  const { data } = await scope.db
-    .from("wedding_members")
-    .select("role")
-    .eq("wedding_id", scope.weddingId)
-    .eq("user_id", userId)
-    .maybeSingle();
-  return (data?.role as MemberRole) ?? null;
-}
-
 export type InviteResult = { userId: string; created: boolean; emailed: boolean };
 
 /**
@@ -77,7 +56,7 @@ export type InviteResult = { userId: string; created: boolean; emailed: boolean 
  */
 export async function invite(
   scope: WeddingScope,
-  args: { email: string; role: MemberRole; actorId?: string; redirectTo?: string },
+  args: { email: string; role: MemberRole; actorId: string; redirectTo?: string },
 ): Promise<InviteResult> {
   const email = args.email.trim().toLowerCase();
   if (!email.includes("@")) throw new Error("A valid email address is required.");
@@ -104,75 +83,33 @@ export async function invite(
     userId = existing.id;
   }
 
-  const { error: memberErr } = await scope.db
-    .from("wedding_members")
-    .upsert(
-      { wedding_id: scope.weddingId, user_id: userId, role: args.role },
-      { onConflict: "user_id,wedding_id" },
-    );
-  if (memberErr) throw new Error(memberErr.message);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId: args.actorId,
-    action: "member.invited",
-    payload: { email, role: args.role, created },
-  });
-
+  await changeMember(scope, userId, args.role, args.actorId);
   return { userId: userId!, created, emailed };
 }
 
-/** Change a member's role. Refuses to demote the last owner. */
-export async function setRole(
-  scope: WeddingScope,
-  args: { userId: string; role: MemberRole; actorId?: string },
-): Promise<void> {
-  const current = await roleOf(scope, args.userId);
-  if (!current) throw new Error("That person is not a member of this wedding.");
-  if (current === "owner" && args.role !== "owner" && (await ownerCount(scope)) <= 1) {
-    throw new Error("This wedding must keep at least one owner.");
-  }
-
-  const { error } = await scope.db
-    .from("wedding_members")
-    .update({ role: args.role })
-    .eq("wedding_id", scope.weddingId)
-    .eq("user_id", args.userId);
-  if (error) throw new Error(error.message);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId: args.actorId,
-    action: "member.role_changed",
-    payload: { userId: args.userId, from: current, to: args.role },
+// The database locks the wedding before it counts owners. Re-inviting
+// an existing account must respect the same rule as a change of role.
+async function changeMember(scope: WeddingScope, userId: string, role: MemberRole | null, actorId: string) {
+  const { error } = await scope.db.rpc("manage_wedding_member", {
+    p_wedding_id: scope.weddingId,
+    p_user_id: userId,
+    p_role: role,
+    p_actor_id: actorId,
+    p_remove: role === null,
   });
+  if (error) throw new Error(error.message);
 }
 
-/** Remove a member. Refuses to remove the last owner or the actor themselves. */
-export async function remove(
+export async function setRole(
   scope: WeddingScope,
-  args: { userId: string; actorId?: string },
-): Promise<void> {
-  if (args.userId === args.actorId) {
-    throw new Error("You can't remove your own access.");
-  }
-  const current = await roleOf(scope, args.userId);
-  if (!current) return; // already gone — idempotent
-  if (current === "owner" && (await ownerCount(scope)) <= 1) {
-    throw new Error("This wedding must keep at least one owner.");
-  }
-
-  const { error } = await scope.db
-    .from("wedding_members")
-    .delete()
-    .eq("wedding_id", scope.weddingId)
-    .eq("user_id", args.userId);
-  if (error) throw new Error(error.message);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId: args.actorId,
-    action: "member.removed",
-    payload: { userId: args.userId, role: current },
+  args: { userId: string; role: MemberRole; actorId: string },
+) {
+  const { error } = await scope.db.rpc("change_existing_role", {
+    p_wedding: scope.weddingId, p_actor: args.actorId, p_user: args.userId, p_role: args.role,
   });
+  if (error) throw new Error(error.message);
+}
+
+export async function remove(scope: WeddingScope, args: { userId: string; actorId: string }) {
+  await changeMember(scope, args.userId, null, args.actorId);
 }

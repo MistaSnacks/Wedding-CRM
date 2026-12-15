@@ -1,6 +1,6 @@
 "use server";
 
-import { requireAdmin, requireEditor } from "@/lib/admin-auth";
+import { requireEditor } from "@/lib/admin-auth";
 import { forWedding } from "@/lib/data/scope";
 import * as vendors from "@/lib/data/vendors";
 import * as budget from "@/lib/data/budget";
@@ -65,10 +65,6 @@ export async function linkVendorItem(vendorId: string, itemId: string, linked: b
     await budget.updateItem(scope, itemId, { vendorId: linked ? vendorId : null }, admin.userId);
     invalidate(vendorId); return { ok: true, message: linked ? "Budget line linked; its amount is unchanged." : "Budget line unlinked." };
   } catch (error) { unstable_rethrow(error); return { ok: false, message: error instanceof Error ? error.message : "The link could not be saved." }; }
-}
-
-export async function vendorDeletionImpact(id: string) {
-  const admin = await requireAdmin(); return vendors.removalImpact(forWedding(admin.weddingId), id);
 }
 
 export async function addPlanningTask(_state: VendorFormState, form: FormData): Promise<VendorFormState> {

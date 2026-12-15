@@ -1,4 +1,5 @@
-import { defaultScope } from "@/lib/data/scope";
+import { requireAdmin } from "@/lib/admin-auth";
+import { forWedding } from "@/lib/data/scope";
 import * as comms from "@/lib/data/comms";
 import { CampaignComposer } from "@/components/admin/CampaignComposer";
 
@@ -14,26 +15,28 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 export default async function CommsPage() {
-  const scope = defaultScope();
-  const needReminder = await comms.needsReminder(scope);
-
-  const { data: history } = await scope.db
-    .from("communications")
-    .select("id, type, channel, subject, sent_at, communication_recipients(status)")
-    .eq("wedding_id", scope.weddingId)
-    .order("sent_at", { ascending: false })
-    .limit(20);
+  const admin = await requireAdmin();
+  const scope = forWedding(admin.weddingId);
+  const [needReminder, { data: history, error }] = await Promise.all([
+    comms.reminderCount(scope),
+    scope.db
+      .from("communications")
+      .select("id, type, channel, subject, sent_at, communication_recipients(status)")
+      .eq("wedding_id", scope.weddingId)
+      .order("sent_at", { ascending: false })
+      .limit(20),
+  ]);
 
   return (
     <div className="flex flex-col gap-5">
       <div>
         <h1 className="text-[22px] font-semibold text-ink">Communications</h1>
         <p className="mt-0.5 text-[13.5px] text-[#6b7167]">
-          {needReminder.length} households could use a reminder (no RSVP, none sent in 7 days)
+          {needReminder} households could use a reminder (no complete RSVP, none sent in 7 days)
         </p>
       </div>
 
-      <CampaignComposer />
+      {admin.role !== "viewer" && <CampaignComposer />}
 
       <div className="rounded-xl border border-hairline p-5">
         <h2 className="text-[14.5px] font-semibold text-ink">History</h2>
@@ -62,7 +65,8 @@ export default async function CommsPage() {
               </div>
             );
           })}
-          {!history?.length && <p className="py-3 text-[13px] text-muted">Nothing sent yet.</p>}
+          {error && <p role="alert">History is unavailable. Refresh before sending another campaign.</p>}
+          {!error && !history?.length && <p className="py-3 text-[13px] text-muted">Nothing sent yet.</p>}
         </div>
       </div>
     </div>

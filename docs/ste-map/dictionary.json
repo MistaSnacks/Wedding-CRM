@@ -1,0 +1,76 @@
+{
+ "terms": [
+  {
+   "id": "household",
+   "term": "household",
+   "pos": "noun",
+   "meaning": "The group on one invitation. It can include one or more guests."
+  },
+  {
+   "id": "guest",
+   "term": "guest",
+   "pos": "noun",
+   "meaning": "One person on a household roster."
+  },
+  {
+   "id": "roster",
+   "term": "roster",
+   "pos": "noun",
+   "meaning": "The people who can answer for a household."
+  },
+  {
+   "id": "invitation",
+   "term": "invitation",
+   "pos": "noun",
+   "meaning": "A link between one household and one event."
+  },
+  {
+   "id": "reply",
+   "term": "reply",
+   "pos": "noun",
+   "meaning": "The attendance choice for one guest at one event."
+  },
+  {
+   "id": "revision",
+   "term": "revision",
+   "pos": "noun",
+   "meaning": "A value that identifies the version an editor saw."
+  },
+  {
+   "id": "campaign",
+   "term": "campaign",
+   "pos": "noun",
+   "meaning": "One reviewed message for a list of households."
+  },
+  {
+   "id": "transaction",
+   "term": "transaction",
+   "pos": "noun",
+   "meaning": "A set of database changes that all succeed or all fail."
+  },
+  {
+   "id": "scope",
+   "term": "scope",
+   "pos": "noun",
+   "meaning": "The wedding that owns the records in a request."
+  },
+  {
+   "id": "fingerprint",
+   "term": "fingerprint",
+   "pos": "noun",
+   "meaning": "A digest that identifies an import for duplicate checks."
+  },
+  {
+   "id": "retry",
+   "term": "retry",
+   "pos": "noun",
+   "meaning": "A second attempt to finish the same request."
+  },
+  {
+   "id": "suppression",
+   "term": "suppression",
+   "pos": "noun",
+   "meaning": "A record that excludes an email address after a bounce or complaint."
+  }
+ ]
+}

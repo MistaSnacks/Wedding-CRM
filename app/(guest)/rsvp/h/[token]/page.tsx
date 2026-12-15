@@ -1,11 +1,8 @@
 import { notFound } from "next/navigation";
-import { getLocale } from "next-intl/server";
 import { defaultScope } from "@/lib/data/scope";
-import * as households from "@/lib/data/households";
-import * as rsvp from "@/lib/data/rsvp";
+import { getRsvpContext } from "@/lib/data/rsvp";
 import * as seating from "@/lib/data/seating";
-import { RsvpFlow } from "@/components/guest/RsvpFlow";
-import type { GuestRow, EventRow, MealOptionRow, QuestionRow, ResponseRow } from "@/lib/types";
+import { RsvpFlow, RsvpUnavailable } from "@/components/guest/RsvpFlow";
 
 export type GuestTableInfo = {
   guestName: string;
@@ -16,23 +13,19 @@ export type GuestTableInfo = {
 export default async function HouseholdRsvpPage({ params }: { params: Promise<{ token: string }> }) {
   const { token } = await params;
   const scope = defaultScope();
-  const household = await households.byAccessToken(scope, token);
-  if (!household) notFound();
-  // NOTE: no cookie writes here — Server Components can't set cookies.
-  // Every RSVP action re-verifies the URL token instead (see actions.ts).
+  let context;
+  try {
+    context = await getRsvpContext(scope, token);
+  } catch {
+    return <RsvpUnavailable reason="loadFailed" />;
+  }
+  if (!context) notFound();
+  const { household, guests, events } = context;
 
-  const [context, { deadline, timeZone }, locale] = await Promise.all([
-    rsvp.getRsvpContext(scope, household.id),
-    rsvp.getDeadlineContext(scope),
-    getLocale(),
-  ]);
-  const deadlinePassed = deadline ? new Date(deadline).getTime() < Date.now() : false;
-
-  // Guest-facing seat reveal (first published event with an assignment wins)
   let tableInfo: GuestTableInfo = null;
-  const publishedEvent = context.events.find((e) => e.seating_published_at);
-  if (publishedEvent && context.guests.length) {
-    for (const g of context.guests as GuestRow[]) {
+  const publishedEvent = events.find((e) => e.seating_published_at);
+  if (publishedEvent) {
+    for (const g of guests) {
       const t = await seating.guestTable(scope, g.id, publishedEvent.id);
       if (t) {
         tableInfo = { guestName: g.first_name, tableName: t.tableName, mates: t.mates };
@@ -43,22 +36,23 @@ export default async function HouseholdRsvpPage({ params }: { params: Promise<{ 
 
   return (
     <RsvpFlow
+      key={token}
       token={token}
-      locale={locale}
+      revision={household.rsvp_revision}
       household={{
         displayName: household.display_name,
         maxPartySize: household.max_party_size,
         plusOneSlots: household.plus_one_slots,
-        rsvpStatus: household.rsvp_status,
+        preferredLocale: household.preferred_locale,
       }}
-      guests={context.guests as GuestRow[]}
-      events={context.events as EventRow[]}
-      meals={context.meals as MealOptionRow[]}
-      questions={context.questions as QuestionRow[]}
-      responses={context.responses as ResponseRow[]}
-      deadline={deadline}
-      timeZone={timeZone}
-      deadlinePassed={deadlinePassed}
+      guests={guests.map(({ rsvp_client_id, ...guest }) => guest)}
+      events={events}
+      meals={context.meals}
+      questions={context.questions}
+      responses={context.responses}
+      deadline={context.deadline}
+      timeZone={context.timeZone}
+      deadlinePassed={context.deadlinePassed}
       tableInfo={tableInfo}
     />
   );

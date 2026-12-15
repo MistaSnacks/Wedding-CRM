@@ -1,5 +1,5 @@
 import type { WeddingScope } from "./scope";
-import type { BudgetItemRow, VendorPriority, VendorRow, VendorStatus } from "@/lib/types";
+import type { VendorPriority, VendorRow } from "@/lib/types";
 import * as activity from "./activity";
 import { invalidateCache } from "@/lib/limiter";
 import {
@@ -9,7 +9,6 @@ import {
   validateVendor,
   type SyncItemFact,
   type SyncPlan,
-  type VendorFact,
   type VendorFieldError,
   type VendorFilter,
   type VendorNotice,
@@ -42,10 +41,6 @@ import { ITEM_FACT_COLS, PAYMENT_FACT_COLS, toPaymentFact, type PaymentFactRow }
 
 const VENDOR_COLS =
   "id, wedding_id, category_id, name, role, status, priority, assigned_to, contact_name, company, email, phone, website, instagram, address, estimated_cents, quoted_cents, contracted_cents, currency, contract_signed_at, booked_at, contract_url, rating, notes, sort_order";
-
-/** Exactly the fields the pure rules read — for the metrics call and the team strip. */
-const VENDOR_FACT_COLS =
-  "id, name, role, status, estimated_cents, quoted_cents, contracted_cents, contract_signed_at, currency, sort_order";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -165,25 +160,6 @@ async function requireVendor(scope: WeddingScope, id: string): Promise<VendorRow
   return data as VendorRow;
 }
 
-/** Just enough of a line to link it, unlink it and name it in the log. */
-type LinkableItem = Pick<
-  BudgetItemRow,
-  "id" | "category_id" | "vendor_id" | "name" | "contracted_cents" | "contracted_source"
->;
-
-/** Confirms a budget line belongs to this wedding before it is linked or unlinked. */
-async function requireItemId(scope: WeddingScope, itemId: string): Promise<LinkableItem> {
-  const { data, error } = await scope.db
-    .from("budget_items")
-    .select("id, category_id, vendor_id, name, contracted_cents, contracted_source")
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", itemId)
-    .maybeSingle();
-  if (error) throw new Error(error.message);
-  if (!data) throw new Error("Budget line not found in this wedding");
-  return data as LinkableItem;
-}
-
 /** Reads every budget line and payment in the wedding, projected to the facts. */
 async function readBudgetFacts(
   scope: WeddingScope,
@@ -289,18 +265,6 @@ export async function list(
   return sortVendors(filterVendors(rows, filter), sort);
 }
 
-/** The narrow projection the rules need — for `metrics.budget` and the team strip. */
-export async function facts(scope: WeddingScope): Promise<VendorFact[]> {
-  const { data, error } = await scope.db
-    .from("vendors")
-    .select(VENDOR_FACT_COLS)
-    .eq("wedding_id", scope.weddingId)
-    .order("sort_order")
-    .order("name");
-  if (error) throw new Error(error.message);
-  return (data ?? []) as VendorFact[];
-}
-
 export async function get(scope: WeddingScope, id: string): Promise<VendorRow> {
   return requireVendor(scope, id);
 }
@@ -363,25 +327,6 @@ export async function detail(
       remainingCents: Math.max(0, forecastCents - paidCents),
     },
   };
-}
-
-/** The distinct roles she has actually used, for the filter and the role picker. */
-export async function rolesInUse(scope: WeddingScope): Promise<string[]> {
-  const { data, error } = await scope.db
-    .from("vendors")
-    .select("role")
-    .eq("wedding_id", scope.weddingId);
-  if (error) throw new Error(error.message);
-
-  const roles = new Map<string, string>();
-  for (const row of (data ?? []) as Array<{ role: string | null }>) {
-    const role = (row.role ?? "").trim();
-    if (role.length === 0) continue;
-    // First casing wins, so the list does not show "DJ" and "dj" as two roles.
-    const key = role.toLowerCase();
-    if (!roles.has(key)) roles.set(key, role);
-  }
-  return [...roles.values()].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
 }
 
 // ---------------------------------------------------------------------------
@@ -539,43 +484,6 @@ export async function update(
   return { vendor, warnings: validation.warnings, sync };
 }
 
-/**
- * Moves a vendor along the lifecycle.
- *
- * Logs `vendor.booked` rather than a generic status change when she books
- * someone, because the couple's activity feed should read like news. Signing is
- * a separate, deliberate edit: this never stamps `contract_signed_at`, which is
- * exactly what keeps a newly booked vendor on the "Contracts Outstanding" card.
- */
-export async function setStatus(
-  scope: WeddingScope,
-  id: string,
-  status: VendorStatus,
-  actorId?: string,
-): Promise<VendorRow> {
-  const existing = await requireVendor(scope, id);
-  const validation = validated({ status }, existing);
-
-  const { data, error } = await scope.db
-    .from("vendors")
-    .update({ status: validation.value.status, updated_at: nowIso() })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id)
-    .select(VENDOR_COLS)
-    .single();
-  if (error) throw new Error(error.message);
-  invalidateMetrics(scope);
-
-  const vendor = data as VendorRow;
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId,
-    action: status === "booked" ? "vendor.booked" : "vendor.status_changed",
-    payload: { vendorId: id, name: vendor.name, from: existing.status, to: vendor.status },
-  });
-  return vendor;
-}
-
 /** What deleting a vendor would touch, for the confirmation dialog. */
 export async function removalImpact(
   scope: WeddingScope,
@@ -630,7 +538,6 @@ export async function remove(
   id: string,
   actorId?: string,
 ): Promise<VendorRemovalImpact> {
-  const vendor = await requireVendor(scope, id);
   const impact = await removalImpact(scope, id);
 
   const { error } = await scope.db.rpc("remove_planning_vendor", { p_wedding_id: scope.weddingId, p_vendor_id: id, p_actor_id: actorId ?? null });
@@ -640,81 +547,7 @@ export async function remove(
   return impact;
 }
 
-/**
- * Attaches a budget line to a vendor, then offers the vendor's contract price
- * to that line through the usual plan — so linking never overwrites a number
- * she typed without asking.
- */
-export async function linkItem(
-  scope: WeddingScope,
-  vendorId: string,
-  itemId: string,
-  actorId?: string,
-): Promise<SyncPlan> {
-  const vendor = await requireVendor(scope, vendorId);
-  const item = await requireItemId(scope, itemId);
-
-  const { error } = await scope.db
-    .from("budget_items")
-    .update({ vendor_id: vendorId, updated_at: nowIso() })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", itemId);
-  if (error) throw new Error(error.message);
-  invalidateMetrics(scope);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId,
-    action: "vendor.item_linked",
-    payload: { vendorId, vendorName: vendor.name, itemId, itemName: item.name },
-  });
-
-  return syncContractedToItems(scope, vendorId, undefined, actorId);
-}
-
-/** Detaches a budget line from its vendor. The line and its payments stay. */
-export async function unlinkItem(
-  scope: WeddingScope,
-  itemId: string,
-  actorId?: string,
-): Promise<void> {
-  const item = await requireItemId(scope, itemId);
-
-  const { error } = await scope.db
-    .from("budget_items")
-    .update({ vendor_id: null, updated_at: nowIso() })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", itemId);
-  if (error) throw new Error(error.message);
-  invalidateMetrics(scope);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId,
-    action: "vendor.item_unlinked",
-    payload: { vendorId: item.vendor_id, itemId, itemName: item.name },
-  });
-}
-
-/**
- * Pushes a vendor's contracted price onto the budget lines linked to them —
- * but only the ones `syncPlan` says may be written.
- *
- * The direction is one way and the refusals are the point: clearing a vendor's
- * price never blanks a budget line, two linked lines are ambiguous and write
- * nothing, and a number a human typed on the budget side comes back as a
- * `conflict` for her to resolve rather than being replaced. The whole plan is
- * returned either way, so a caller can show what changed *and* what did not.
- *
- * `previousContractedCents` is the vendor's price before this edit; with it,
- * a line still holding the old price is a resync rather than an overwrite.
- * Passing `undefined` makes the plan stricter, never looser.
- *
- * The migration also ships a `set_vendor_contracted_price` RPC that writes
- * every linked line unconditionally. It is deliberately not used: it cannot
- * express "refuse this one", which is the rule this function exists to enforce.
- */
-export async function syncContractedToItems(
+async function syncContractedToItems(
   scope: WeddingScope,
   vendorId: string,
   previousContractedCents: number | null | undefined,

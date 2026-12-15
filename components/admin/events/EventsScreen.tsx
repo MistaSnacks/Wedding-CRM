@@ -21,6 +21,7 @@ import { reorderEvents, type EventFormState } from "@/app/admin/(dashboard)/even
  */
 
 export type EventView = {
+  revision: number;
   id: string;
   name: string;
   /** Preformatted in the wedding's timezone by the page. */
@@ -55,8 +56,8 @@ export function EventsScreen({
   const [order, setOrder] = useState<string[]>(() => events.map((e) => e.id));
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState<{ id: string; tab: "edit" | "invites" } | null>(null);
-  const [invites, setInvites] = useState<Record<string, string[]>>({});
-  const [scopes, setScopes] = useState<Record<string, boolean>>({});
+  const [invites, setInvites] = useState<Record<string, { source: EventView; ids: string[] }>>({});
+  const [scopes, setScopes] = useState<Record<string, { source: EventView; all: boolean }>>({});
   const [dragId, setDragId] = useState<string | null>(null);
   const [liftedId, setLiftedId] = useState<string | null>(null);
   const [orderError, setOrderError] = useState<string | null>(null);
@@ -73,8 +74,11 @@ export function EventsScreen({
     ...events.filter((e) => !order.includes(e.id)),
   ];
 
-  const invitedIds = (event: EventView) => invites[event.id] ?? event.invitedHouseholdIds;
-  const everyoneFor = (event: EventView) => scopes[event.id] ?? event.everyone;
+  // Discard an optimistic override as soon as a fresh server snapshot arrives.
+  const invitedIds = (event: EventView) =>
+    invites[event.id]?.source === event ? invites[event.id].ids : event.invitedHouseholdIds;
+  const everyoneFor = (event: EventView) =>
+    scopes[event.id]?.source === event ? scopes[event.id].all : event.everyone;
 
   /**
    * Optimistic reorder. A server refusal returns `ok:false`; a dropped
@@ -133,16 +137,6 @@ export function EventsScreen({
 
   function afterSave(result: EventFormState) {
     setAdding(false);
-    // The form can move both the invite list and the standing rule, and the
-    // render that follows the save is authoritative — drop the local overrides
-    // rather than letting a stale optimistic value outrank it.
-    const savedId = result.savedEventId;
-    if (savedId !== undefined) {
-      const without = <T,>(prev: Record<string, T>): Record<string, T> =>
-        Object.fromEntries(Object.entries(prev).filter(([id]) => id !== savedId));
-      setInvites(without);
-      setScopes(without);
-    }
     setOpen(
       result.openInvites && result.savedEventId
         ? { id: result.savedEventId, tab: "invites" }
@@ -199,6 +193,7 @@ export function EventsScreen({
           <EventForm
             eventId={null}
             initial={{
+              revision: null,
               name: "",
               date: "",
               time: "",
@@ -353,6 +348,7 @@ export function EventsScreen({
                   <EventForm
                     eventId={event.id}
                     initial={{
+                      revision: event.revision,
                       name: event.name,
                       date: event.dateField,
                       time: event.timeField,
@@ -378,9 +374,9 @@ export function EventsScreen({
                     households={households}
                     selected={selected}
                     everyone={everyone}
-                    onChange={(next) => setInvites((prev) => ({ ...prev, [event.id]: next }))}
+                    onChange={(next) => setInvites((prev) => ({ ...prev, [event.id]: { source: event, ids: next } }))}
                     onEveryoneChange={(next) =>
-                      setScopes((prev) => ({ ...prev, [event.id]: next }))
+                      setScopes((prev) => ({ ...prev, [event.id]: { source: event, all: next } }))
                     }
                   />
                 </div>

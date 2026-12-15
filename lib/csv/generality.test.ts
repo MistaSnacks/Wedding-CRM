@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync } from "fs";
 import path from "path";
@@ -71,6 +72,13 @@ function stripComments(text: string): string {
 }
 
 describe("tenant agnosticism", () => {
+  it("keeps comment markers inside quoted URLs and removes the comments around them", () => {
+    fc.assert(fc.property(fc.string(), fc.constantFrom("'", '"', '\x60'), (path, quote) => {
+      const literal = quote + "https://example.test/" + path.replace(/['"\\`]/g, "\\$&") + "/*name*/" + quote;
+      expect(stripComments(`/*before*/ ${literal} //after`).trim()).toBe(literal);
+    }));
+  });
+
   it("contains no wedding-specific literals in importer source", () => {
     const dir = path.resolve(__dirname);
     const sources = readdirSync(dir)

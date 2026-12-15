@@ -1,0 +1,51 @@
+---
+title: "Two overlapping changes"
+---
+stateDiagram-v2
+  state "Legend" as legend {
+    lg0: Breaks KeepOpen or KeepOwner
+    lg1: Path to the KeepOpen or KeepOwner bug
+  }
+  class lg0 breaks
+  class lg1 bugPath
+  s0: Sent
+  s1: Two owners
+  s2: One event ready
+  s3: One edit ready
+  s4: Delivered
+  s5: One owner
+  s6: Opened
+  s7: Both events ready
+  s8: Both edits ready
+  s9: One owner, one edit left
+  s10: Opened, delivery pending
+  s11: Open lost
+  s12: No owner
+  [*] --> s0
+  [*] --> s1
+  s0 --> s2: check status
+  s1 --> s3: check owner count
+  s2 --> s4: record delivery
+  s2 --> s7: check status
+  s2 --> s6: record open
+  s3 --> s5: demote one owner
+  s3 --> s8: check owner count
+  s7 --> s4: record delivery
+  s7 --> s10: record open
+  s8 --> s9: demote one owner
+  s4 --> s6: record open
+  s9 --> s12: demote one owner
+  s10 --> s11: record delivery
+  classDef breaks fill:#ffecee,stroke:#e72e3b,stroke-width:2.5px,color:#cd2834
+  class s0 bugPath
+  class s1 bugPath
+  class s2 bugPath
+  class s3 bugPath
+  class s7 bugPath
+  class s8 bugPath
+  class s9 bugPath
+  class s10 bugPath
+  class s11 breaks
+  class s11 bugPath
+  class s12 breaks
+  class s12 bugPath

@@ -1,7 +1,6 @@
 import { requireAdmin } from "@/lib/admin-auth";
 import { forWedding } from "@/lib/data/scope";
-import * as households from "@/lib/data/households";
-import type { SeatAssignmentRow, SeatingTableRow, ResponseRow, MealOptionRow } from "@/lib/types";
+import { reportData } from "@/lib/reports/guest";
 
 export const dynamic = "force-dynamic";
 
@@ -9,24 +8,12 @@ export const dynamic = "force-dynamic";
 export default async function PlaceCardsPage() {
   const admin = await requireAdmin();
   const scope = forWedding(admin.weddingId);
-  const [hhs, { data: seats }, { data: tables }, { data: responses }, { data: meals }] = await Promise.all([
-    households.list(scope),
-    scope.db.from("seat_assignments").select("guest_id, event_id, table_id, seat_number").eq("wedding_id", scope.weddingId),
-    scope.db.from("seating_tables").select("id, event_id, name, capacity, shape, pos_x, pos_y").eq("wedding_id", scope.weddingId),
-    scope.db.from("guest_event_responses").select("guest_id, event_id, attending, meal_option_id, responded_at, responded_via").eq("wedding_id", scope.weddingId),
-    scope.db.from("meal_options").select("id, name, is_kids_meal, sort_order, event_id, is_active, name_i18n").eq("wedding_id", scope.weddingId),
-  ]);
-
-  const guests = hhs.flatMap((h) => h.guests);
+  const { seated, events } = await reportData(scope, "seating");
   const byTable = new Map<string, Array<{ name: string; meal: string; seat: number | null }>>();
-  for (const s of (seats ?? []) as SeatAssignmentRow[]) {
-    const g = guests.find((x) => x.id === s.guest_id);
-    const t = ((tables ?? []) as SeatingTableRow[]).find((x) => x.id === s.table_id);
-    if (!g || !t) continue;
-    const mealId = ((responses ?? []) as ResponseRow[]).find((r) => r.guest_id === g.id && r.meal_option_id)?.meal_option_id;
-    const meal = ((meals ?? []) as MealOptionRow[]).find((m) => m.id === mealId)?.name ?? "";
-    if (!byTable.has(t.name)) byTable.set(t.name, []);
-    byTable.get(t.name)!.push({ name: `${g.first_name} ${g.last_name}`, meal, seat: s.seat_number });
+  for (const { g, event, seat, meal } of seated) {
+    const label = events.length > 1 ? `${event} · ${seat.name}` : seat.name;
+    if (!byTable.has(label)) byTable.set(label, []);
+    byTable.get(label)!.push({ name: `${g.first_name} ${g.last_name}`, meal, seat: seat.seat_number });
   }
 
   const sorted = [...byTable.entries()].sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }));

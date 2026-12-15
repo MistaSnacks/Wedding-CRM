@@ -6,7 +6,7 @@ import { ImportWizard } from "@/components/admin/ImportWizard";
 import { ExportCenter, type ExportReport } from "@/components/admin/ExportCenter";
 import { ReviewInbox, type AppliedItem, type InboxItem } from "@/components/admin/ReviewInbox";
 import * as submissions from "@/lib/data/submissions";
-import { classify, scoreCandidates } from "@/lib/sync/match";
+import { autoMatchByEmail, classify, isMultiPerson } from "@/lib/sync/match";
 import { parseSubmission } from "@/lib/sync/sheet";
 import { configuredReader, loadCandidatePool } from "@/lib/sync/run";
 
@@ -20,7 +20,7 @@ const REPORTS: ExportReport[] = [
   { key: "attending", label: "Attending guests", group: "RSVPs", description: "Everyone who said yes, with their meal choice" },
   { key: "declined", label: "Declined guests", group: "RSVPs", description: "Everyone who said no" },
   { key: "pending", label: "Awaiting reply", group: "RSVPs", description: "Invited guests who haven't answered yet" },
-  { key: "caterer", label: "Caterer report", group: "For your vendors", description: "Attending guests with meals, kids' meals, and dietary needs" },
+  { key: "caterer", label: "Caterer report", group: "For your vendors", description: "One row per attending guest and event, with meals and dietary needs" },
   { key: "meals", label: "Meal counts", group: "For your vendors", description: "Totals for each dish" },
   { key: "dietary", label: "Dietary restrictions", group: "For your vendors", description: "Guests with dietary notes or allergies, and their tables" },
   { key: "accessibility", label: "Accessibility requests", group: "For your vendors", description: "Guests who asked for accommodations" },
@@ -33,22 +33,25 @@ export default async function ImportsPage() {
   // own requireAdmin gate). Only the write surface below is editor-gated.
   const admin = await requireAdmin();
   const scope = forWedding(admin.weddingId);
-  const context = await loadImportContext(scope);
   const canImport = admin.role !== "viewer";
 
   // The review inbox: score each waiting response against the guest list here,
   // server-side, so the browser never sees the whole directory.
-  const [pending, applied, pool] = await Promise.all([
+  const [context, pending, applied, pool] = await Promise.all([
+    loadImportContext(scope),
     submissions.listByStatus(scope, "pending"),
     submissions.listApplied(scope),
     loadCandidatePool(scope),
   ]);
 
+  const householdNames = new Map(pool.map((c) => [c.householdId, c.householdName]));
+  const match = autoMatchByEmail(pool);
   const inboxItems: InboxItem[] = pending.map((row) => {
     const s = parseSubmission(row.raw);
-    const decision = classify(s, scoreCandidates(s, pool), pool);
+    const decision = classify(s, pool, match);
     return {
       id: row.id,
+      version: row.resolved_at,
       name: `${s.first} ${s.last}`.trim(),
       email: s.email,
       phone: s.phone,
@@ -56,25 +59,24 @@ export default async function ImportsPage() {
       notes: s.notes,
       receivedAt: s.receivedAt,
       optOut: s.optOut,
-      multiPerson: decision.bucket === "review" ? decision.multiPerson : false,
-      candidates:
-        decision.bucket === "review"
-          ? decision.candidates.map((c) => ({
-              householdId: c.householdId,
-              householdName: c.householdName,
-              guestName: c.guestName,
-              score: c.score,
-              reasons: c.reasons,
-            }))
-          : [],
+      multiPerson: isMultiPerson(s),
+      // An undone or changed submission still needs a manual choice, even
+      // when the email identifies a household and the name does not match.
+      candidates: decision.bucket === "auto_email" ? [{
+        householdId: decision.householdId,
+        householdName: householdNames.get(decision.householdId)!,
+        guestName: "household email",
+        score: 1,
+        reasons: [decision.reason],
+      }] : decision.bucket === "review" ? decision.candidates : [],
     };
   });
 
-  const householdNames = new Map(pool.map((c) => [c.householdId, c.householdName]));
   const appliedItems: AppliedItem[] = applied.map((row) => {
     const s = parseSubmission(row.raw);
     return {
       id: row.id,
+      version: row.resolved_at,
       name: `${s.first} ${s.last}`.trim() || s.email,
       householdName: (row.household_id && householdNames.get(row.household_id)) || "a household",
       fields: Object.keys(row.applied ?? {}),

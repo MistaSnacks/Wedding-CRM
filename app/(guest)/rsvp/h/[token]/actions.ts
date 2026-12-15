@@ -1,60 +1,57 @@
 "use server";
 
 import { defaultScope } from "@/lib/data/scope";
-import * as households from "@/lib/data/households";
-import * as rsvpData from "@/lib/data/rsvp";
-import { RsvpValidationError } from "@/lib/data/rsvp";
+import { submitGuest, wantsHotelRecs, RsvpValidationError } from "@/lib/data/rsvp";
 import { sendConfirmationEmail } from "@/lib/email/send";
 import { env } from "@/lib/env";
 import { rateLimit } from "@/lib/limiter";
-import type { SubmitRsvpPayload } from "@/lib/types";
+import type { RsvpDraft } from "@/lib/domain/rsvp-flow";
 
 export type SubmitResult =
-  | { ok: true; status: string }
+  | { ok: true; status: string; revision: string }
   | { ok: false; error: string };
 
-/**
- * Both autosave (complete=false) and final submit (complete=true).
- * The token in the URL is re-verified on every call — the household can only
- * ever write to itself.
- */
-export async function saveRsvp(
-  token: string,
-  payload: Omit<SubmitRsvpPayload, "via">,
-): Promise<SubmitResult> {
+export async function saveRsvp(token: string, payload: RsvpDraft, revision: string): Promise<SubmitResult> {
   const limit = await rateLimit(`rsvp:${token}`, { limit: 30, windowSec: 60 });
   if (!limit.ok) return { ok: false, error: "rate_limited" };
 
   const scope = defaultScope();
-  const household = await households.byAccessToken(scope, token);
-  if (!household) return { ok: false, error: "not_found" };
-
-  if (await rsvpData.deadlinePassed(scope)) return { ok: false, error: "deadline_passed" };
-
+  let result;
   try {
-    const result = await rsvpData.submit(scope, household.id, { ...payload, via: "guest" });
-    if (payload.complete && household.email) {
-      // Read the stored answer rather than the payload: autosaves may have
-      // carried the hotel answer in an earlier call than the final submit.
-      const hotel = await rsvpData.wantsHotelRecs(scope, household.id);
-      await sendConfirmationEmail({
-        to: household.email,
-        accessToken: household.access_token,
-        locale: household.preferred_locale,
-        hotelRecsUrl: hotel ? env().HOTEL_RECS_URL : null,
-      });
-    }
-    return { ok: true, status: result.status };
+    result = await submitGuest(scope, token, payload, revision);
   } catch (e) {
     if (e instanceof RsvpValidationError) return { ok: false, error: e.code };
-    console.error("saveRsvp failed:", e);
+    console.error("Could not save RSVP.");
     return { ok: false, error: "unknown" };
   }
+
+  // The RSVP committed. A mail failure must not invite the guest to submit it twice.
+  const { household } = result;
+  if (!result.replayed) {
+    try {
+      const hotel = await wantsHotelRecs(scope, household.id, result.questions);
+      // The contact or token may have changed since this form loaded.
+      const { data: contact, error } = await scope.db.rpc("campaign_eligible", { p_wedding: scope.weddingId })
+        .select("id,email,preferred_locale").eq("access_token", token).eq("id", household.id).maybeSingle();
+      if (error) throw new Error("Could not check RSVP contact.");
+      if (contact?.email) {
+        await sendConfirmationEmail({
+          to: contact.email,
+          accessToken: token,
+          locale: contact.preferred_locale,
+          hotelRecsUrl: hotel ? env().HOTEL_RECS_URL : null,
+        });
+      }
+    } catch {
+      console.error("Could not send RSVP confirmation.");
+    }
+  }
+  return { ok: true, status: result.status, revision: result.revision };
 }
 
 export async function rememberLocale(token: string, locale: string): Promise<void> {
   if (!["en", "es", "vi"].includes(locale)) return;
-  const scope = defaultScope();
-  const household = await households.byAccessToken(scope, token);
-  if (household) await households.setPreferredLocale(scope, household.id, locale);
+  const { db, weddingId } = defaultScope();
+  await db.from("households").update({ preferred_locale: locale })
+    .eq("wedding_id", weddingId).eq("access_token", token).is("archived_at", null);
 }

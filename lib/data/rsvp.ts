@@ -1,6 +1,7 @@
+import { z } from "zod";
 import type { WeddingScope } from "./scope";
-import type { SubmitRsvpPayload, EventRow, MealOptionRow, QuestionRow, ResponseRow } from "@/lib/types";
-import { validateSubmission, dedupePlusOnes, type SubmissionGuest } from "@/lib/domain/invitation-rules";
+import type { SubmitRsvpPayload, EventRow, MealOptionRow, QuestionRow, HouseholdRow } from "@/lib/types";
+import { checkReplies, type RsvpGuest, type RsvpReply } from "@/lib/domain/rsvp-flow";
 import { invalidateCache } from "@/lib/limiter";
 
 export class RsvpValidationError extends Error {
@@ -9,115 +10,122 @@ export class RsvpValidationError extends Error {
   }
 }
 
-/** Everything the guest flow needs to render a household's RSVP. */
-export async function getRsvpContext(scope: WeddingScope, householdId: string) {
-  const [{ data: guests }, { data: invites }, { data: meals }, { data: questions }, { data: responses }] =
-    await Promise.all([
-      scope.db.from("guests").select("*").eq("household_id", householdId).order("created_at"),
-      scope.db
-        .from("household_event_invites")
-        .select("events(id, name, starts_at, venue_name, rsvp_enabled, seating_published_at, sort_order)")
-        .eq("household_id", householdId),
-      scope.db.from("meal_options").select("id, name, is_kids_meal, sort_order, event_id, is_active, name_i18n").eq("wedding_id", scope.weddingId).eq("is_active", true).order("sort_order"),
-      scope.db.from("rsvp_questions").select("id, label, type, options, scope, sort_order, is_active").eq("wedding_id", scope.weddingId).eq("is_active", true).order("sort_order"),
-      scope.db
-        .from("guest_event_responses")
-        .select("guest_id, event_id, attending, meal_option_id, responded_at, responded_via")
-        .eq("wedding_id", scope.weddingId),
-    ]);
+type Invitation = Pick<HouseholdRow, "id" | "display_name" | "max_party_size" | "plus_one_slots" | "preferred_locale"> & {
+  rsvp_revision: string;
+  guests: Array<RsvpGuest & { rsvp_client_id: string | null; guest_event_responses: RsvpReply[] }>;
+  household_event_invites: { events: EventRow }[];
+  weddings: {
+    rsvp_deadline: string | null;
+    timezone: string;
+    meal_options: MealOptionRow[];
+    rsvp_questions: (QuestionRow & { event_id: string | null })[];
+  };
+};
 
-  const events = ((invites ?? []) as unknown as Array<{ events: EventRow }>)
-    .map((i) => i.events)
-    .filter((e) => e.rsvp_enabled)
-    .sort((a, b) => a.sort_order - b.sort_order);
-
-  const guestIds = new Set((guests ?? []).map((g: { id: string }) => g.id));
-
+/** One snapshot for the roster, invitations, menu and replies. No wedding-wide response scan. */
+export async function getRsvpContext({ db, weddingId }: WeddingScope, token: string) {
+  const { data, error } = await db.from("households")
+    .select(`
+      id, display_name, max_party_size, plus_one_slots, preferred_locale, rsvp_revision,
+      guests(id, first_name, last_name, origin, age_type, dietary_restrictions, rsvp_client_id,
+        guest_event_responses(guest_id, event_id, attending, meal_option_id)),
+      household_event_invites(events!inner(id, name, starts_at, venue_name, rsvp_enabled, seating_published_at, sort_order)),
+      weddings!inner(timezone, rsvp_deadline,
+        meal_options(id, name, is_kids_meal, sort_order, event_id, is_active, name_i18n),
+        rsvp_questions(id, event_id, label, type, options, scope, sort_order, is_active))
+    `)
+    .eq("wedding_id", weddingId)
+    .eq("access_token", token)
+    .is("archived_at", null)
+    .eq("guests.wedding_id", weddingId)
+    .eq("guests.guest_event_responses.wedding_id", weddingId)
+    .eq("household_event_invites.wedding_id", weddingId)
+    .eq("household_event_invites.events.wedding_id", weddingId)
+    .eq("household_event_invites.events.rsvp_enabled", true)
+    .eq("weddings.rsvp_questions.is_active", true)
+    .eq("weddings.rsvp_questions.scope", "household")
+    .order("created_at", { referencedTable: "guests" })
+    .maybeSingle();
+  if (error) throw new Error("Could not load the invitation.");
+  if (!data) return null;
+  const { guests: rows, household_event_invites, weddings, ...household } = data as unknown as Invitation;
+  const ordered = (a: { sort_order: number }, b: { sort_order: number }) => a.sort_order - b.sort_order;
+  const events = household_event_invites.map((i) => i.events).sort(ordered);
+  const eventIds = new Set(events.map((e) => e.id));
+  const responses = rows.flatMap((g) => g.guest_event_responses).filter((r) => eventIds.has(r.event_id));
+  const chosen = new Set(responses.map((r) => r.meal_option_id));
   return {
-    guests: guests ?? [],
+    household,
+    guests: rows.map(({ guest_event_responses, ...guest }) => guest),
     events,
-    meals: (meals ?? []) as MealOptionRow[],
-    questions: (questions ?? []) as QuestionRow[],
-    responses: ((responses ?? []) as ResponseRow[]).filter((r) => guestIds.has(r.guest_id)),
+    responses,
+    meals: weddings.meal_options.filter((m) => m.is_active || chosen.has(m.id)).sort(ordered),
+    questions: weddings.rsvp_questions.filter((q) => !q.event_id || eventIds.has(q.event_id)).sort(ordered),
+    timeZone: weddings.timezone,
+    deadline: weddings.rsvp_deadline,
+    deadlinePassed: !!weddings.rsvp_deadline && Date.parse(weddings.rsvp_deadline) <= Date.now(),
   };
 }
 
-/**
- * Validates with the domain engine, then submits atomically via the
- * submit_rsvp Postgres function. Throws RsvpValidationError on rule breaches.
- */
-export async function submit(
+// Only the guest editor's fields may reach the service-role RPC.
+const id = z.guid().toLowerCase();
+const reply = z.strictObject({
+  event_id: id,
+  attending: z.enum(["yes", "no"]),
+  meal_option_id: id.nullable().optional(),
+});
+export const guestPayloadSchema = z.strictObject({
+  complete: z.literal(true),
+  responses: z.array(reply.extend({ guest_id: id })).min(1),
+  new_plus_ones: z.array(z.strictObject({
+    client_id: id,
+    first_name: z.string().trim().min(1),
+    last_name: z.string().trim().min(1),
+    responses: z.array(reply).min(1),
+  })).optional(),
+  guest_fields: z.array(z.strictObject({ guest_id: id, dietary_restrictions: z.string() })).optional(),
+  answers: z.array(z.strictObject({ question_id: id, value: z.union([z.string(), z.boolean()]) })).optional(),
+});
+
+export async function submitGuest(scope: WeddingScope, token: string, input: unknown, revision: string) {
+  const parsed = guestPayloadSchema.safeParse(input);
+  if (!parsed.success) throw new RsvpValidationError("incomplete_rsvp");
+  const context = await getRsvpContext(scope, token);
+  if (!context) throw new RsvpValidationError("not_found");
+  if (context.deadlinePassed) throw new RsvpValidationError("deadline_passed");
+  const problem = checkReplies(context, parsed.data);
+  if (problem) {
+    throw new RsvpValidationError(context.household.rsvp_revision !== revision ? "rsvp_changed" : problem);
+  }
+  const { data, error } = await scope.db.rpc("submit_guest_rsvp", {
+    p_wedding_id: scope.weddingId,
+    p_household_id: context.household.id,
+    p_expected_revision: revision,
+    p_payload: parsed.data,
+  });
+  const result = verifyCommit(scope, parsed.data.complete, data, error);
+  return { ...result, household: context.household, questions: context.questions };
+}
+
+/** Admin edits apply to a single reply. The guest form always sends a full roster. */
+export async function submitAdminResponse(
   scope: WeddingScope,
   householdId: string,
-  payload: SubmitRsvpPayload,
-): Promise<{ status: string }> {
-  const [{ data: household }, { data: guests }] = await Promise.all([
-    scope.db
-      .from("households")
-      .select("id, max_party_size, plus_one_slots")
-      .eq("wedding_id", scope.weddingId)
-      .eq("id", householdId)
-      .single(),
-    scope.db.from("guests").select("id, origin, first_name, last_name").eq("household_id", householdId),
-  ]);
-  if (!household) throw new Error("household not found");
-
-  const known = (guests ?? []).map(
-    (g: { id: string; origin: "named" | "plus_one"; first_name: string; last_name: string }) => ({
-      id: g.id,
-      origin: g.origin,
-      firstName: g.first_name,
-      lastName: g.last_name,
-    }),
-  );
-
-  // Idempotency: a re-submitted plus-one (autosave, retry, edit) matches the
-  // guest row it already created instead of consuming another slot.
-  const incoming = (payload.new_plus_ones ?? []).map((p) => ({
-    firstName: p.first_name,
-    lastName: p.last_name,
-    responses: p.responses,
-  }));
-  const { existing: reusedPlusOnes, fresh } = dedupePlusOnes(known, incoming);
-
-  payload = {
-    ...payload,
-    responses: [
-      ...payload.responses,
-      ...reusedPlusOnes.flatMap((r) =>
-        r.responses.map((resp) => ({
-          guest_id: r.guestId,
-          event_id: resp.event_id,
-          attending: resp.attending,
-          meal_option_id: resp.meal_option_id ?? null,
-        })),
-      ),
-    ],
-    new_plus_ones: fresh.map((p) => ({
-      first_name: p.firstName,
-      last_name: p.lastName,
-      responses: p.responses,
-    })),
-  };
-
-  const submitted: SubmissionGuest[] = [
-    ...Array.from(new Set(payload.responses.map((r) => r.guest_id))).map((guestId) => ({ guestId })),
-    ...(payload.new_plus_ones ?? []).map((p) => ({
-      newPlusOne: { firstName: p.first_name, lastName: p.last_name },
-    })),
-  ];
-
-  const verdict = validateSubmission(
-    { maxPartySize: household.max_party_size, plusOneSlots: household.plus_one_slots },
-    known,
-    submitted,
-  );
-  if (!verdict.ok) throw new RsvpValidationError(verdict.code);
-
-  const { data, error } = await scope.db.rpc("submit_rsvp", {
-    p_household_id: householdId,
-    p_payload: payload,
+  response: SubmitRsvpPayload["responses"][number],
+  revision: string, actorId: string,
+) {
+  const result = await scope.db.rpc("submit_admin_reply", {
+    p_wedding: scope.weddingId, p_household: householdId,
+    p_revision: revision, p_response: response, p_actor: actorId,
   });
+  verifyCommit(scope, false, result.data, result.error);
+}
+
+function verifyCommit(
+  scope: WeddingScope, complete: boolean,
+  data: { status: string; revision: string; replayed: boolean } | null,
+  error: { message: string } | null,
+) {
   if (error) {
     const knownRpcErrors = new Set([
       "not_found",
@@ -128,13 +136,17 @@ export async function submit(
       "unknown_guest",
       "invalid_meal",
       "incomplete_rsvp",
+      "rsvp_changed",
     ]);
     if (knownRpcErrors.has(error.message)) throw new RsvpValidationError(error.message);
     throw new Error(error.message);
   }
 
+  if (!data || (complete && !["completed", "declined"].includes(data.status))) {
+    throw new RsvpValidationError("incomplete_rsvp");
+  }
   invalidateCache(`metrics:${scope.weddingId}`);
-  return data as { status: string };
+  return data;
 }
 
 /**
@@ -156,55 +168,13 @@ export function hotelRecsRequested(
 }
 
 /** Whether this household answered yes to the hotel-recommendations question. */
-export async function wantsHotelRecs(scope: WeddingScope, householdId: string): Promise<boolean> {
-  const [{ data: questions }, { data: answers }] = await Promise.all([
-    scope.db
-      .from("rsvp_questions")
-      .select("id, type, label")
-      .eq("wedding_id", scope.weddingId)
-      .eq("is_active", true),
-    scope.db
-      .from("rsvp_answers")
-      .select("question_id, value")
-      .eq("wedding_id", scope.weddingId)
-      .eq("household_id", householdId),
-  ]);
-  return hotelRecsRequested(questions ?? [], answers ?? []);
-}
-
-export async function getDeadline(scope: WeddingScope): Promise<string | null> {
-  const { data } = await scope.db
-    .from("weddings")
-    .select("rsvp_deadline")
-    .eq("id", scope.weddingId)
-    .single();
-  return data?.rsvp_deadline ?? null;
-}
-
-/**
- * The deadline together with the zone it should be read in.
- *
- * They travel as a pair because the deadline alone cannot be formatted: it is
- * an instant, and 06:59Z is the evening of the twelfth in Los Angeles but the
- * morning of the thirteenth in UTC. Showing a guest the wrong one of those tells
- * them to reply on a day the form has already stopped accepting.
- */
-export async function getDeadlineContext(
-  scope: WeddingScope,
-): Promise<{ deadline: string | null; timeZone: string }> {
-  const { data } = await scope.db
-    .from("weddings")
-    .select("rsvp_deadline, timezone")
-    .eq("id", scope.weddingId)
-    .single();
-  return {
-    deadline: data?.rsvp_deadline ?? null,
-    timeZone: data?.timezone ?? "America/Los_Angeles",
-  };
-}
-
-export async function deadlinePassed(scope: WeddingScope): Promise<boolean> {
-  const deadline = await getDeadline(scope);
-  if (!deadline) return false;
-  return new Date(deadline).getTime() < Date.now();
+export async function wantsHotelRecs(scope: WeddingScope, householdId: string, questions: QuestionRow[]): Promise<boolean> {
+  const hotelIds = questions.filter(isHotelQuestion).map((q) => q.id);
+  if (!hotelIds.length) return false;
+  const { data: answers } = await scope.db.from("rsvp_answers")
+    .select("question_id, value")
+    .eq("wedding_id", scope.weddingId)
+    .eq("household_id", householdId)
+    .in("question_id", hotelIds);
+  return hotelRecsRequested(questions, answers ?? []);
 }

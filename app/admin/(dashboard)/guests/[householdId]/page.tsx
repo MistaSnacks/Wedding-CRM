@@ -1,6 +1,7 @@
+import { requireAdmin } from "@/lib/admin-auth";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { defaultScope } from "@/lib/data/scope";
+import { forWedding } from "@/lib/data/scope";
 import * as households from "@/lib/data/households";
 import * as comms from "@/lib/data/comms";
 import { env } from "@/lib/env";
@@ -13,8 +14,8 @@ import { HouseholdEvents } from "@/components/admin/events/HouseholdEvents";
 import type { MailingAddress } from "@/lib/csv/types";
 import { formatWhen } from "@/components/admin/events/when";
 import { removeGuest } from "@/app/admin/(dashboard)/guests/actions";
-import * as events from "@/lib/data/events";
-import type { MealOptionRow } from "@/lib/types";
+import * as facts from "@/lib/data/guest-facts";
+import { z } from "zod";
 
 export const dynamic = "force-dynamic";
 
@@ -35,35 +36,38 @@ function timeAgo(iso: string): string {
 
 export default async function HouseholdDetailPage({
   params,
+  searchParams,
 }: {
   params: Promise<{ householdId: string }>;
+  searchParams: Promise<{ error?: string }>;
 }) {
   const { householdId } = await params;
-  const scope = defaultScope();
+  const admin = await requireAdmin();
+  const scope = forWedding(admin.weddingId);
+  const canEdit = admin.role !== "viewer";
+  const { error } = await searchParams;
 
-  let detail;
-  try {
-    detail = await households.getDetail(scope, householdId);
-  } catch {
-    notFound();
-  }
-
-  const { data: meals } = await scope.db
-    .from("meal_options")
-    .select("id, name, is_kids_meal, sort_order, event_id, is_active, name_i18n")
-    .eq("wedding_id", scope.weddingId)
-    .order("sort_order");
-  const commHistory = await comms.historyForHousehold(scope, householdId);
-
-  // The invite matrix from the household's side. `detail.events` only carries
-  // the ones they're already invited to, so the full list is read separately —
-  // the unticked events are the whole point of the control.
-  const [allEvents, invitedEventIds, wedding] = await Promise.all([
-    events.list(scope),
-    events.invitedEventIds(scope, householdId),
+  if (!z.guid().safeParse(householdId).success) notFound();
+  const result = await Promise.all([
+    households.getDetail(scope, householdId),
+    facts.meals(scope),
+    facts.events(scope),
+    comms.historyForHousehold(scope, householdId),
     scope.db.from("weddings").select("timezone").eq("id", scope.weddingId).single(),
-  ]);
-  const timeZone: string = wedding.data?.timezone ?? "America/Los_Angeles";
+  ]).catch(() => null);
+  if (!result || result[4].error) {
+    return (
+      <section role="alert" className="rounded-xl border border-hairline p-5">
+        <p>We could not load this household. No changes were made.</p>
+        <a href={`/admin/guests/${householdId}`} className="font-semibold text-olive-deep underline">Try again</a>
+      </section>
+    );
+  }
+  const [detail, meals, allEvents, commHistory, wedding] = result;
+  if (!detail) notFound();
+  const invitedEventIds = detail.events.map((event) => event.id);
+  const timeZone = wedding.data.timezone;
+  const canRsvp = detail.guests.length > 0 && detail.events.some((event) => event.rsvp_enabled);
 
   const rsvpUrl = `${env().NEXT_PUBLIC_APP_URL}/rsvp/h/${detail.access_token}`;
   const invitationType =
@@ -81,7 +85,7 @@ export default async function HouseholdDetailPage({
             {detail.rsvp_status}
           </span>
           <div className="flex-1" />
-          <CopyButton text={rsvpUrl} label="Copy RSVP link" />
+          {canRsvp && <CopyButton text={rsvpUrl} label="Copy RSVP link" />}
           <CopyButton text={detail.invite_code} label={`Code: ${detail.invite_code}`} variant="secondary" />
         </div>
         <p className="mt-1 text-[13.5px] text-[#6b7167]">
@@ -94,6 +98,25 @@ export default async function HouseholdDetailPage({
 
       <div className="flex items-start gap-4 max-md:flex-col">
         <div className="flex w-full flex-[1.6] flex-col gap-3">
+          {!detail.guests.length && (
+            <p role="alert" className="rounded-xl bg-blush p-4 text-sm text-rose-deep">
+              This household cannot RSVP. Check the invitation and add each guest by name before you share the link.
+            </p>
+          )}
+          {detail.guests.length > 0 && !canRsvp && (
+            <p role="alert" className="rounded-xl bg-blush p-4 text-sm text-rose-deep">
+              This household cannot RSVP. Add an invitation to an event that accepts replies.
+            </p>
+          )}
+          {error === "changed" && (
+            <p role="alert" className="text-sm text-rose-deep">Someone else changed this household. Review the latest details before you save again.</p>
+          )}
+          {error === "occupied_slots" && (
+            <p role="alert" className="text-sm text-rose-deep">The current guests need more places. Remove the guest first or keep the previous limits.</p>
+          )}
+          {error === "last_guest" && (
+            <p role="alert" className="text-sm text-rose-deep">Add another guest before you remove the last one.</p>
+          )}
           {detail.guests.map((g) => (
             <div key={g.id} className="flex items-center gap-4 rounded-xl border border-hairline px-4.5 p-4 max-md:flex-wrap max-md:gap-3">
               <div className="w-[170px] flex-shrink-0 max-md:w-full">
@@ -111,13 +134,15 @@ export default async function HouseholdDetailPage({
                 return (
                   <ResponseCell
                     key={e.id}
+                    revision={detail.rsvp_revision}
+                    canEdit={canEdit}
                     householdId={detail.id}
                     guestId={g.id}
                     eventId={e.id}
                     eventName={e.name}
                     attending={r?.attending ?? "pending"}
                     mealOptionId={r?.meal_option_id ?? null}
-                    meals={(meals ?? []) as MealOptionRow[]}
+                    meals={meals}
                     isChild={g.age_type !== "adult"}
                   />
                 );
@@ -129,13 +154,18 @@ export default async function HouseholdDetailPage({
                   <span className="text-muted">No dietary notes</span>
                 )}
               </div>
-              <ConfirmButton label="Remove" confirmLabel="Confirm remove?" action={removeGuest.bind(null, detail.id, g.id)} />
+              {canEdit && detail.guests.length > 1 && (
+                <ConfirmButton label="Remove" confirmLabel="Confirm remove?" action={removeGuest.bind(null, detail.id, g.id)} />
+              )}
             </div>
           ))}
 
-          <AddGuestForm householdId={detail.id} />
+          {canEdit && <AddGuestForm householdId={detail.id} />}
 
           <HouseholdEditor
+            key={detail.contact_revision}
+            revision={detail.contact_revision}
+            canEdit={canEdit}
             householdId={detail.id}
             displayName={detail.display_name}
             email={detail.email}
@@ -149,6 +179,8 @@ export default async function HouseholdDetailPage({
 
         <div className="flex w-full flex-1 flex-col gap-4">
           <HouseholdEvents
+            canEdit={canEdit}
+            key={invitedEventIds.join(",")}
             householdId={detail.id}
             invited={invitedEventIds}
             events={allEvents.map((e) => ({

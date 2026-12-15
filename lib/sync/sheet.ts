@@ -94,7 +94,7 @@ export type ParsedSubmission = {
   /** Blank means English; only es/vi are meaningful overrides. */
   language: Locale;
   receivedAt: string;
-  /** Confirmed present in real data (`Ty Huynh`); honoured immediately. */
+  /** Only an explicit opt-out can change attendance. Other notes stay free text. */
   optOut: boolean;
 };
 
@@ -112,7 +112,7 @@ export function parseSubmission(row: SheetRow): ParsedSubmission {
     notes,
     language: language === "es" || language === "vi" ? language : "en",
     receivedAt: cell(row, "Received At"),
-    optOut: /opt.?out/i.test(notes),
+    optOut: /^opt[\s-]?out[.!]?$/i.test(notes),
   };
 }
 

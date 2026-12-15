@@ -47,10 +47,11 @@ export function DeleteEventButton({
   }
 
   function fire(confirmation: string) {
+    if (!impact) return;
     setPhase("deleting");
     startTransition(async () => {
       try {
-        const result = await deleteEvent(eventId, confirmation);
+        const result = await deleteEvent(eventId, confirmation, impact);
         if (result.ok) {
           onDeleted();
           return;
@@ -58,11 +59,8 @@ export function DeleteEventButton({
         setPhase("idle");
         setError(result.message ?? "That didn't delete. Nothing was changed.");
       } catch {
-        // The request never landed. Say so rather than letting the rejection
-        // reach the error boundary — and be unambiguous that nothing went,
-        // because "did my delete happen?" is the worst question to be left with.
         setPhase("idle");
-        setError("Couldn't reach the server — the connection dropped. Nothing was deleted.");
+        setError("We lost the connection. Reload to check whether the event was deleted.");
       }
     });
   }
@@ -86,7 +84,7 @@ export function DeleteEventButton({
           return;
         }
         setImpact(result.impact);
-        if (result.impact.replied > 0 || result.impact.mealsChosen > 0) {
+        if (result.impact.requiresConfirmation) {
           setTyped("");
           setPhase("guarded");
         } else {
@@ -144,30 +142,20 @@ export function DeleteEventButton({
   );
 }
 
-/**
- * The true cost, in the units the numbers are actually counted in.
- *
- * `replied` counts households — one reply per envelope is how she thinks about
- * it — while `mealsChosen` counts guests, because a meal is chosen per person
- * and one household can contribute several. Saying "and 3 have chosen meals"
- * after "14 households have replied" would read as 3 households and understate
- * what is being destroyed.
- */
 export function deletionSentence(name: string, impact: DeletionImpact): string {
-  const replied =
-    impact.replied === 1
-      ? `1 household has already replied to ${name}`
-      : `${impact.replied} households have already replied to ${name}`;
-  const meals =
-    impact.mealsChosen === 1 ? "1 guest has chosen a meal" : `${impact.mealsChosen} guests have chosen meals`;
-
-  if (impact.replied > 0 && impact.mealsChosen > 0) {
-    return `${replied}, and ${meals}. Deleting it removes those replies permanently.`;
+  const items: string[] = [];
+  function count(n: number, one: string, many = one + "s") {
+    if (n) items.push(`${n} ${n === 1 ? one : many}`);
   }
-  if (impact.replied > 0) {
-    return `${replied}. Deleting it removes those replies permanently.`;
-  }
-  return `${meals} for ${name}. Deleting it removes those choices permanently.`;
+  count(impact.replied, "household reply", "household replies");
+  count(impact.mealsChosen, "meal choice");
+  count(impact.dishes, "menu option");
+  count(impact.tables, "seating table");
+  count(impact.seats, "seat assignment");
+  count(impact.questions, "RSVP question");
+  count(impact.answers, "RSVP answer");
+  count(impact.budgetLinks, "budget link");
+  return `Deleting ${name} permanently removes ${new Intl.ListFormat("en").format(items)}.`;
 }
 
 function GuardDialog({
@@ -221,7 +209,7 @@ function GuardDialog({
           {deletionSentence(eventName, impact)}
         </p>
         <p className="mt-2 text-[12.5px] leading-relaxed text-muted">
-          {`Their invitations to it go too — ${impact.households} ${
+          {`This also removes invitations for ${impact.households} ${
             impact.households === 1 ? "household" : "households"
           }. There is no undo.`}
         </p>

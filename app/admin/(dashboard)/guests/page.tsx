@@ -1,5 +1,6 @@
 import Link from "next/link";
-import { defaultScope } from "@/lib/data/scope";
+import { requireAdmin } from "@/lib/admin-auth";
+import { forWedding } from "@/lib/data/scope";
 import * as households from "@/lib/data/households";
 import type { HouseholdFilter } from "@/lib/types";
 import { NewHouseholdForm } from "@/components/admin/NewHouseholdForm";
@@ -9,6 +10,7 @@ export const dynamic = "force-dynamic";
 
 const FILTERS: Array<{ key: HouseholdFilter; label: string }> = [
   { key: "all", label: "All" },
+  { key: "missing_guests", label: "Missing guests" },
   { key: "pending", label: "Pending" },
   { key: "started", label: "Started" },
   { key: "attending", label: "Attending" },
@@ -26,10 +28,12 @@ const FILTERS: Array<{ key: HouseholdFilter; label: string }> = [
 export default async function GuestsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string; filter?: string; new?: string }>;
+  searchParams: Promise<{ q?: string; filter?: string; new?: string; error?: string }>;
 }) {
   const params = await searchParams;
-  const scope = defaultScope();
+  const admin = await requireAdmin();
+  const scope = forWedding(admin.weddingId);
+  const canEdit = admin.role !== "viewer";
   const filter = (FILTERS.some((f) => f.key === params.filter) ? params.filter : "all") as HouseholdFilter;
   // Text filtering happens live in the client; the chip filter stays server-side.
   const rows = await households.search(scope, { filter });
@@ -52,7 +56,7 @@ export default async function GuestsPage({
         <h1 className="flex-1 text-[22px] font-semibold text-ink">Guests</h1>
       </div>
 
-      {params.new === "1" && <NewHouseholdForm />}
+      {canEdit && params.new === "1" && <NewHouseholdForm missingGuests={params.error === "missing_guests"} />}
 
       <div className="flex flex-wrap gap-1.5 max-md:flex-nowrap max-md:overflow-x-auto max-md:pb-1">
         {FILTERS.map((f) => (
@@ -70,7 +74,12 @@ export default async function GuestsPage({
         ))}
       </div>
 
-      <GuestList rows={listRows} initialQuery={params.q ?? ""} filter={filter} canDelete />
+      {filter === "missing_guests" && rows.length > 0 && (
+        <p className="text-sm text-rose-deep">
+          These households cannot RSVP yet. Open each household to check the invitation and add the missing guests.
+        </p>
+      )}
+      <GuestList rows={listRows} initialQuery={params.q ?? ""} filter={filter} canDelete={canEdit} />
     </div>
   );
 }

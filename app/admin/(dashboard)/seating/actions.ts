@@ -104,12 +104,6 @@ export async function assignGuest(
   }
 }
 
-/**
- * Seats a whole household at one table, one row at a time. A guest who fails
- * part-way leaves the ones before him seated, so the failure is reported rather
- * than swallowed: she reloads and sees who actually made it, instead of a chart
- * that quietly disagrees with the database.
- */
 export async function assignHousehold(
   guestIds: string[],
   eventId: string,
@@ -117,10 +111,7 @@ export async function assignHousehold(
 ): Promise<ActionResult> {
   try {
     const admin = await requireEditor();
-    const scope = forWedding(admin.weddingId);
-    for (const guestId of guestIds) {
-      await seating.assign(scope, guestId, eventId, tableId, admin.userId);
-    }
+    await seating.assignGroup(forWedding(admin.weddingId), guestIds, eventId, tableId, admin.userId);
     revalidatePath("/admin/seating");
     return { ok: true };
   } catch (error) {
@@ -147,7 +138,7 @@ export async function setSeatingPublished(
 ): Promise<ActionResult> {
   try {
     const admin = await requireEditor();
-    await seating.setPublished(forWedding(admin.weddingId), eventId, published);
+    await seating.setPublished(forWedding(admin.weddingId), eventId, published, admin.userId);
     revalidatePath("/admin/seating");
     return { ok: true };
   } catch (error) {

@@ -35,7 +35,17 @@ export function validateCsv(
       warnings.push({ line: 1, message: `Group "${key}" has only unnamed rows — skipped.` });
       continue;
     }
-    const { household, notInvited } = buildHousehold(group, mapping, errors, warnings);
+    // A bad email or capacity belongs to the whole invitation. Keep the
+    // skipped-row report and preview in sync with the partial commit.
+    const problems: RowError[] = [];
+    const { household, notInvited } = buildHousehold(group, mapping, problems, warnings);
+    if (problems.length) {
+      const message = problems.map((p) => p.message).join(" ");
+      for (const line of [...group.rows.map((r) => r.line), ...group.blankLines]) {
+        errors.push({ line, message });
+      }
+      continue;
+    }
     households.push({
       ...household,
       guests: group.rows.map(({ row, line }) => buildGuest(row, line, mapping, context, notInvited, warnings)),

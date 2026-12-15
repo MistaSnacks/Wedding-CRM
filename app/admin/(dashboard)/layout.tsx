@@ -1,5 +1,5 @@
 import { requireAdmin } from "@/lib/admin-auth";
-import { defaultScope } from "@/lib/data/scope";
+import { forWedding } from "@/lib/data/scope";
 import { AdminSidebar } from "@/components/admin/AdminSidebar";
 import { HeaderSearch } from "@/components/admin/HeaderSearch";
 import { FilmBackdrop } from "@/components/FilmBackdrop";
@@ -11,12 +11,14 @@ import Link from "next/link";
 
 export default async function AdminLayout({ children }: { children: React.ReactNode }) {
   const admin = await requireAdmin();
-  const scope = defaultScope();
-  const { data: wedding } = await scope.db
-    .from("weddings")
-    .select("couple_names, wedding_date, rsvp_deadline, timezone")
-    .eq("id", scope.weddingId)
-    .single();
+  const scope = forWedding(admin.weddingId);
+  const [{ data: wedding }, seen] = await Promise.all([
+    scope.db.from("weddings")
+      .select("couple_names, wedding_date, rsvp_deadline, timezone")
+      .eq("id", scope.weddingId)
+      .single(),
+    readChangelogMark(admin.userId, admin.weddingId),
+  ]);
 
   // The venue's zone, not the server's: a Vercel function runs in UTC and
   // would otherwise count a sleep that hasn't happened yet.
@@ -30,7 +32,7 @@ export default async function AdminLayout({ children }: { children: React.ReactN
 
   const initials = admin.email.slice(0, 2).toUpperCase();
 
-  const whatsNew = unseenEntries(await readChangelogMark(admin.userId, admin.weddingId));
+  const whatsNew = unseenEntries(seen);
 
   const weddingDay = formatCalendarDate(wedding?.wedding_date ?? null);
   const dateLabel = weddingDay && daysOut !== null ? `${weddingDay} · ${daysOut} days out` : null;

@@ -9,13 +9,12 @@ import type {
 import * as activity from "./activity";
 import { invalidateCache } from "@/lib/limiter";
 import {
+  AllocationError,
   allocateByPercent,
   assembleTree,
   effectiveCostCents,
   overduePayments,
-  paymentsDueThisMonth,
   rollUpBudget,
-  splitDeposit,
   upcomingPayments,
   validateCategory,
   validateItem,
@@ -143,29 +142,6 @@ export type BudgetTree = {
   currency: string;
 };
 
-export type BudgetSummary = {
-  maxSpendCents: number | null;
-  forecastCents: number;
-  paidCents: number;
-  /** forecast − paid, floored at zero. "Still to pay". */
-  dueCents: number;
-  benchmarkCents: number;
-  benchmarkDeltaCents: number | null;
-  /** maxSpend − forecast. "Left in budget". Null when no total is set; negative means over. */
-  remainingAfterForecastCents: number | null;
-  /** Σ unpaid scheduled payments. */
-  scheduledUnpaidCents: number;
-  health: BudgetTotals["health"];
-  overdueCount: number;
-  overdueCents: number;
-  dueThisMonthCount: number;
-  dueThisMonthCents: number;
-  mixedCurrency: boolean;
-  itemCount: number;
-  currency: string;
-  benchmarkLabel: string;
-};
-
 /**
  * A category draft. Every field is optional so an inline edit can send one:
  * `update` merges the omitted ones from the stored row before validating.
@@ -224,14 +200,6 @@ export type PaymentInput = {
 export type ItemWriteResult = { item: BudgetItemRow; warning: string | null };
 export type PaymentWriteResult = { payment: BudgetPaymentRow; warning: string | null };
 
-export type CategoryRemovalImpact = {
-  items: number;
-  payments: number;
-  paidCents: number;
-  /** Vendors filed under this category. They block a delete too (FK is `restrict`). */
-  vendors: number;
-};
-
 /** Upcoming payments reach a month ahead unless the caller says otherwise. */
 export const UPCOMING_WINDOW_DAYS = 30;
 
@@ -274,11 +242,6 @@ function uniqueSlug(name: string, taken: Set<string>): string {
     const candidate = `${base}-${n}`;
     if (!taken.has(candidate)) return candidate;
   }
-}
-
-/** Case- and whitespace-insensitive name match, for "does this category exist?". */
-function nameKey(name: string): string {
-  return name.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
 // ---------------------------------------------------------------------------
@@ -390,10 +353,6 @@ export async function settings(scope: WeddingScope): Promise<BudgetSettings> {
   return readSettings(scope);
 }
 
-export async function maxSpend(scope: WeddingScope): Promise<number | null> {
-  return (await readSettings(scope)).maxSpendCents;
-}
-
 /**
  * The whole budget — categories, their lines, and every line's payments — in
  * one round of five parallel queries.
@@ -471,75 +430,6 @@ export async function tree(
   };
 }
 
-/**
- * The headline numbers for the Overview cards.
- *
- * The same tables as `tree` with the narrow fact projections, and deliberately
- * **not** implemented as `tree(...)` plus a discard: the dashboard should never
- * pay to fetch every note, quantity and receipt link on every line just to
- * render four totals.
- */
-export async function summary(
-  scope: WeddingScope,
-  now: Date,
-  timeZone: string,
-): Promise<BudgetSummary> {
-  const [settingsRow, categoriesResult, itemsResult, paymentsResult] = await Promise.all([
-    readSettings(scope),
-    scope.db
-      .from("budget_categories")
-      .select("id, name, target_cents, benchmark_cents, is_contingency, sort_order")
-      .eq("wedding_id", scope.weddingId)
-      .order("sort_order")
-      .order("id"),
-    scope.db
-      .from("budget_items")
-      .select(ITEM_FACT_COLS)
-      .eq("wedding_id", scope.weddingId)
-      .order("sort_order")
-      .order("id"),
-    scope.db
-      .from("budget_payments")
-      .select(PAYMENT_FACT_COLS)
-      .eq("wedding_id", scope.weddingId)
-      .order("due_date", { nullsFirst: false })
-      .order("id"),
-  ]);
-  if (categoriesResult.error) throw new Error(categoriesResult.error.message);
-  if (itemsResult.error) throw new Error(itemsResult.error.message);
-  if (paymentsResult.error) throw new Error(paymentsResult.error.message);
-
-  const categories: CategoryFact[] = categoriesResult.data ?? [];
-  const items: ItemFact[] = itemsResult.data ?? [];
-  const payments = ((paymentsResult.data ?? []) as PaymentFactRow[]).map(toPaymentFact);
-
-  const totals = rollUpBudget(
-    assembleTree(categories, items, payments, now, timeZone),
-    settingsRow.maxSpendCents,
-  );
-  const thisMonth = paymentsDueThisMonth(payments, now, timeZone);
-
-  return {
-    maxSpendCents: totals.maxSpendCents,
-    forecastCents: totals.forecastCents,
-    paidCents: totals.paidCents,
-    dueCents: totals.dueCents,
-    benchmarkCents: totals.benchmarkCents,
-    benchmarkDeltaCents: totals.benchmark.deltaCents,
-    remainingAfterForecastCents: totals.remainingAfterForecastCents,
-    scheduledUnpaidCents: totals.outstandingScheduledCents,
-    health: totals.health,
-    overdueCount: totals.overdueCount,
-    overdueCents: totals.overdueCents,
-    dueThisMonthCount: thisMonth.count,
-    dueThisMonthCents: thisMonth.cents,
-    mixedCurrency: totals.mixedCurrency,
-    itemCount: totals.itemCount,
-    currency: settingsRow.currency,
-    benchmarkLabel: settingsRow.benchmarkLabel,
-  };
-}
-
 export async function listCategories(scope: WeddingScope): Promise<BudgetCategoryRow[]> {
   const { data, error } = await scope.db
     .from("budget_categories")
@@ -576,9 +466,12 @@ export async function listPayments(
 // Wedding-level settings
 // ---------------------------------------------------------------------------
 
+const changedBudget = "The budget changed. Reload the page and review the latest values before saving.";
+
 export async function setMaxSpend(
   scope: WeddingScope,
   cents: number | null,
+  previousTotal: number | null,
   actorId?: string,
 ): Promise<void> {
   if (cents !== null && (!Number.isInteger(cents) || cents < 0)) {
@@ -587,11 +480,15 @@ export async function setMaxSpend(
     ]);
   }
 
-  const { error } = await scope.db
+  const update = scope.db
     .from("weddings")
     .update({ budget_total_cents: cents, updated_at: nowIso() })
     .eq("id", scope.weddingId);
+  const { data, error } = await (previousTotal === null
+    ? update.is("budget_total_cents", null)
+    : update.eq("budget_total_cents", previousTotal)).select("id").maybeSingle();
   if (error) throw new Error(error.message);
+  if (!data) throw new AllocationError(changedBudget);
   invalidateMetrics(scope);
 
   await activity.log(scope, {
@@ -643,173 +540,6 @@ export async function createCategory(
     payload: { categoryId: created.id, name: created.name },
   });
   return created;
-}
-
-/**
- * Patches only the fields the caller sent. The slug is never rewritten: it is
- * the key the seed and the importer match on, so a rename must not break them.
- */
-export async function updateCategory(
-  scope: WeddingScope,
-  id: string,
-  input: BudgetCategoryInput,
-  actorId?: string,
-): Promise<BudgetCategoryRow> {
-  const existing = await requireCategory(scope, id);
-
-  const validation = validateCategory({ name: input.name ?? existing.name });
-  if (!validation.ok) throw new BudgetValidationError(validation.errors);
-
-  const patch: Record<string, unknown> = { updated_at: nowIso() };
-  if (input.name !== undefined) patch.name = validation.value.name;
-  if (input.targetCents !== undefined) patch.target_cents = input.targetCents;
-  if (input.benchmarkCents !== undefined) patch.benchmark_cents = input.benchmarkCents;
-  if (input.isContingency !== undefined) patch.is_contingency = input.isContingency;
-  if (input.notes !== undefined) patch.notes = orNull(input.notes);
-
-  const { data, error } = await scope.db
-    .from("budget_categories")
-    .update(patch)
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id)
-    .select(CATEGORY_COLS)
-    .single();
-  if (error) throw new Error(error.message);
-  invalidateMetrics(scope);
-
-  const updated = data as BudgetCategoryRow;
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId,
-    action: "budget.category_updated",
-    payload: { categoryId: id, name: updated.name },
-  });
-  return updated;
-}
-
-/** What is filed under a category, for the confirmation dialog. */
-export async function categoryRemovalImpact(
-  scope: WeddingScope,
-  id: string,
-): Promise<CategoryRemovalImpact> {
-  await requireCategory(scope, id);
-
-  const [itemsResult, vendorsResult] = await Promise.all([
-    scope.db
-      .from("budget_items")
-      .select("id")
-      .eq("wedding_id", scope.weddingId)
-      .eq("category_id", id),
-    scope.db
-      .from("vendors")
-      .select("id")
-      .eq("wedding_id", scope.weddingId)
-      .eq("category_id", id),
-  ]);
-  if (itemsResult.error) throw new Error(itemsResult.error.message);
-  if (vendorsResult.error) throw new Error(vendorsResult.error.message);
-
-  const itemIds = ((itemsResult.data ?? []) as Array<{ id: string }>).map((i) => i.id);
-  if (itemIds.length === 0) {
-    return { items: 0, payments: 0, paidCents: 0, vendors: (vendorsResult.data ?? []).length };
-  }
-
-  const { data: payments, error: paymentsError } = await scope.db
-    .from("budget_payments")
-    .select("amount_cents, paid_at")
-    .eq("wedding_id", scope.weddingId)
-    .in("budget_item_id", itemIds);
-  if (paymentsError) throw new Error(paymentsError.message);
-
-  const rows: Array<{ amount_cents: number; paid_at: string | null }> = payments ?? [];
-  return {
-    items: itemIds.length,
-    payments: rows.length,
-    paidCents: rows
-      .filter((p) => p.paid_at !== null)
-      .reduce((sum, p) => sum + p.amount_cents, 0),
-    vendors: (vendorsResult.data ?? []).length,
-  };
-}
-
-/**
- * Deletes an **empty** category, and refuses otherwise.
- *
- * The foreign keys from `budget_items` and `vendors` are `on delete restrict`,
- * so a category holding money cannot be deleted at all — deliberately. Rather
- * than let Postgres answer with a constraint name, this reads the impact first
- * and says what is in the way. Never cascade a delete into someone's budget:
- * moving the lines somewhere is a decision only she can make.
- */
-export async function removeCategory(
-  scope: WeddingScope,
-  id: string,
-  actorId?: string,
-): Promise<CategoryRemovalImpact> {
-  const category = await requireCategory(scope, id);
-  const impact = await categoryRemovalImpact(scope, id);
-
-  if (impact.items > 0 || impact.vendors > 0) {
-    const blockers = [
-      impact.items > 0 ? `${impact.items} budget ${impact.items === 1 ? "line" : "lines"}` : null,
-      impact.vendors > 0 ? `${impact.vendors} ${impact.vendors === 1 ? "vendor" : "vendors"}` : null,
-    ].filter((part): part is string => part !== null);
-    throw new Error(
-      `"${category.name}" still has ${blockers.join(" and ")} in it. Move them to another category first.`,
-    );
-  }
-
-  const { error } = await scope.db
-    .from("budget_categories")
-    .delete()
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id);
-  if (error) throw new Error(error.message);
-  invalidateMetrics(scope);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId,
-    action: "budget.category_removed",
-    payload: { categoryId: id, name: category.name },
-  });
-  return impact;
-}
-
-/**
- * Writes `sort_order` to match the given order.
- *
- * One scoped update per row, run together. Ids outside this wedding match
- * nothing, so a foreign id is a no-op rather than a cross-tenant write. There
- * is no `reorder_budget_categories` RPC yet, so unlike `events.reorder` this is
- * not one statement — a failure mid-flight can leave a partial order, which the
- * next drag corrects.
- */
-export async function reorderCategories(
-  scope: WeddingScope,
-  orderedIds: string[],
-  actorId?: string,
-): Promise<void> {
-  const results = await Promise.all(
-    orderedIds.map((id, index) =>
-      scope.db
-        .from("budget_categories")
-        .update({ sort_order: index, updated_at: nowIso() })
-        .eq("wedding_id", scope.weddingId)
-        .eq("id", id),
-    ),
-  );
-  for (const result of results) {
-    if (result.error) throw new Error(result.error.message);
-  }
-  invalidateMetrics(scope);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId,
-    action: "budget.categories_reordered",
-    payload: { order: orderedIds },
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -890,92 +620,6 @@ export async function createItem(
     payload: { itemId: item.id, categoryId, name: item.name },
   });
   return { item, warning: validation.warning ?? null };
-}
-
-/**
- * A line and its payment schedule in one call: total in, deposit in, balance
- * computed.
- *
- * The app does the subtraction — making someone work the balance out on the
- * vendor's invoice and type it back is exactly the arithmetic that sends a
- * couple back to the spreadsheet. Both payment rows go in one multi-row insert,
- * which is a single statement, so a half-written schedule is not possible. A
- * deposit equal to the total produces one payment, not one plus a $0 row nobody
- * can explain.
- */
-export async function createItemWithDeposit(
-  scope: WeddingScope,
-  input: BudgetItemInput & {
-    totalCents: number;
-    depositCents: number;
-    depositDue?: string | null;
-    balanceDue?: string | null;
-  },
-  actorId?: string,
-): Promise<{ item: BudgetItemRow; payments: BudgetPaymentRow[]; warning: string | null }> {
-  const split = splitDeposit(input.totalCents, input.depositCents);
-  if (!split.ok) throw new BudgetValidationError([{ field: "amount", message: split.message }]);
-
-  const { item, warning } = await createItem(
-    scope,
-    { ...input, contractedCents: input.totalCents },
-    actorId,
-  );
-
-  const rows = [
-    ...(split.deposit > 0
-      ? [
-          {
-            wedding_id: scope.weddingId,
-            budget_item_id: item.id,
-            vendor_id: item.vendor_id,
-            label: "Deposit",
-            kind: "deposit",
-            amount_cents: split.deposit,
-            currency: item.currency,
-            due_date: orNull(input.depositDue),
-            sort_order: 0,
-          },
-        ]
-      : []),
-    ...(split.balance > 0
-      ? [
-          {
-            wedding_id: scope.weddingId,
-            budget_item_id: item.id,
-            vendor_id: item.vendor_id,
-            label: "Final balance",
-            kind: "final",
-            amount_cents: split.balance,
-            currency: item.currency,
-            due_date: orNull(input.balanceDue),
-            sort_order: 1,
-          },
-        ]
-      : []),
-  ];
-  if (rows.length === 0) return { item, payments: [], warning };
-
-  const { data, error } = await scope.db.from("budget_payments").insert(rows).select(PAYMENT_COLS);
-  if (error) throw new Error(error.message);
-  invalidateMetrics(scope);
-
-  const payments = (data ?? []) as BudgetPaymentRow[];
-  for (const payment of payments) {
-    await activity.log(scope, {
-      actorType: "admin",
-      actorId,
-      action: "payment.created",
-      payload: {
-        paymentId: payment.id,
-        itemId: item.id,
-        label: payment.label,
-        amountCents: payment.amount_cents,
-        dueDate: payment.due_date,
-      },
-    });
-  }
-  return { item, payments, warning };
 }
 
 export async function updateItem(
@@ -1099,36 +743,6 @@ export async function moveItem(
     payload: { itemId: id, name: item.name, categoryId, categoryName: category.name },
   });
   return item;
-}
-
-/** Same shape as `reorderCategories`, narrowed to one category's lines. */
-export async function reorderItems(
-  scope: WeddingScope,
-  categoryId: string,
-  orderedIds: string[],
-  actorId?: string,
-): Promise<void> {
-  const results = await Promise.all(
-    orderedIds.map((id, index) =>
-      scope.db
-        .from("budget_items")
-        .update({ sort_order: index, updated_at: nowIso() })
-        .eq("wedding_id", scope.weddingId)
-        .eq("category_id", categoryId)
-        .eq("id", id),
-    ),
-  );
-  for (const result of results) {
-    if (result.error) throw new Error(result.error.message);
-  }
-  invalidateMetrics(scope);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId,
-    action: "budget.items_reordered",
-    payload: { categoryId, order: orderedIds },
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1402,35 +1016,27 @@ export async function setPaymentPaid(
 // Percentage seeding
 // ---------------------------------------------------------------------------
 
-/**
- * Turns "my budget is $60,000, split it the usual way" into category targets.
- *
- * `allocateByPercent` does the apportionment (largest-remainder, so the slices
- * sum to the cent). This function only writes: a category whose name already
- * exists — compared case-insensitively, because "Flowers + Decor" and
- * "flowers + decor" are the same category to a person — has its `target_cents`
- * updated, and anything new is inserted. **Nothing is ever deleted**, so
- * re-running the wizard cannot destroy a category she added by hand.
- */
+/** Only the rendered total and targets can guard a stale setup form. */
 export async function seedAllocation(
   scope: WeddingScope,
   totalCents: number,
-  plan: AllocationSlice[],
+  plan: (AllocationSlice & { id: string | null; previous: number | null })[],
+  previousTotal: number | null,
   actorId?: string,
-): Promise<BudgetCategoryRow[]> {
+): Promise<void> {
   const slices = allocateByPercent(totalCents, plan);
-  const existing = await listCategories(scope);
-  const byName = new Map(existing.map((c) => [nameKey(c.name), c]));
+  // Only a new category needs a free slug and a sort position.
+  const existing = plan.some(c => c.id === null) ? await listCategories(scope) : [];
   const takenSlugs = new Set(existing.map((c) => c.slug));
   let nextOrder = existing.reduce((max, c) => Math.max(max, c.sort_order + 1), 0);
 
   const inserts: Array<Record<string, unknown>> = [];
-  const updates: Array<{ id: string; targetCents: number }> = [];
+  const updates = [];
 
-  for (const slice of slices) {
-    const match = byName.get(nameKey(slice.name));
-    if (match) {
-      updates.push({ id: match.id, targetCents: slice.targetCents });
+  for (const [index, slice] of slices.entries()) {
+    const { id, previous } = plan[index];
+    if (id !== null) {
+      updates.push({ id, name: slice.name, previous, target_cents: slice.targetCents, is_contingency: slice.isContingency });
       continue;
     }
     const slug = uniqueSlug(slice.name, takenSlugs);
@@ -1446,32 +1052,11 @@ export async function seedAllocation(
     nextOrder += 1;
   }
 
-  const results = await Promise.all([
-    ...updates.map((u) =>
-      scope.db
-        .from("budget_categories")
-        .update({ target_cents: u.targetCents, updated_at: nowIso() })
-        .eq("wedding_id", scope.weddingId)
-        .eq("id", u.id),
-    ),
-    ...(inserts.length > 0
-      ? [scope.db.from("budget_categories").insert(inserts)]
-      : []),
-    scope.db
-      .from("weddings")
-      .update({ budget_total_cents: totalCents, updated_at: nowIso() })
-      .eq("id", scope.weddingId),
-  ]);
-  for (const result of results) {
-    if (result.error) throw new Error(result.error.message);
-  }
-  invalidateMetrics(scope);
-
-  await activity.log(scope, {
-    actorType: "admin",
-    actorId,
-    action: "budget.seeded",
-    payload: { totalCents, plan: slices, created: inserts.length, updated: updates.length },
+  const { error } = await scope.db.rpc("allocate_budget", {
+    p_wedding: scope.weddingId, p_total: totalCents, p_previous_total: previousTotal,
+    p_updates: updates, p_new: inserts, p_actor: actorId ?? null,
   });
-  return listCategories(scope);
+  if (error?.message === "budget_changed") throw new AllocationError(changedBudget);
+  if (error) throw new Error(error.message);
+  invalidateMetrics(scope);
 }

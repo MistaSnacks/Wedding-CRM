@@ -19,6 +19,10 @@
     }
   },
   "flow": {
+    "loadFailed": "We couldn’t load your invitation. Please try again.",
+    "reload": "Reload invitation",
+    "backToSearch": "Back to invitation search",
+    "previousMeal": "Your choice · {meal} (no longer offered)",
     "welcome": "WELCOME",
     "invitedTo": "You're invited to {events}.",
     "deadline": "Please respond for each guest by {date}.",
@@ -49,7 +53,7 @@
     "reviewDeclining": "Declining",
     "reviewNoMeal": "No meal selected",
     "submit": "Send our RSVP",
-    "autosave": "Your progress saves automatically",
+    "saveOnSend": "Your answers are saved when you send your RSVP. Refreshing this page will clear unsent changes.",
     "confirmedTitle": "Thank you!",
     "confirmedBody": "Your RSVP has been received. We can't wait to celebrate with you.",
     "confirmedEdit": "You can return to this page to make changes until {date}.",
@@ -60,6 +64,8 @@
     "more": "+{count} more",
     "wrongTable": "Wrong table? Let us know",
     "errors": {
+      "rsvp_changed": "Someone updated this invitation. Your latest changes were not saved. Check your choices here, then reload to see the new RSVP.",
+      "invitation_unavailable": "We can’t take your RSVP yet because this invitation is missing guests or events. Please contact Juliet & Juan to update it.",
       "no_plus_one_slot": "Your invitation doesn't have room for another guest. If something looks off, use your original link or contact Juliet & Juan.",
       "over_party_size": "That's more guests than your invitation includes. Please double-check your party.",
       "unknown_guest": "Something didn't match your invitation. Please reload the page and try again.",

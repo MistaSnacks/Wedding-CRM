@@ -1,6 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_WEDDING_ID, type WeddingScope } from "@/lib/data/scope";
 import { SheetAccessError } from "./sheet";
-import { assertNotSuddenlyEmpty, isOpenForAutoApply } from "./run";
+import { assertNotSuddenlyEmpty, isOpenForAutoApply, runSync } from "./run";
+
+it.each([true, false])("restricts the sheet to its wedding before reading it (dryRun=%s)", async dryRun => {
+  const db = {} as WeddingScope["db"];
+  const reader = vi.fn().mockRejectedValue(new Error("reader invoked"));
+  await expect(runSync({ weddingId: "other", db }, reader, { dryRun })).rejects.toThrow(SheetAccessError);
+  expect(reader).not.toHaveBeenCalled();
+  await expect(runSync({ weddingId: DEFAULT_WEDDING_ID, db }, reader, { dryRun })).rejects.toThrow("reader invoked");
+  expect(reader).toHaveBeenCalledOnce();
+});
 
 describe("isOpenForAutoApply", () => {
   it("takes on a row it has never seen", () => {

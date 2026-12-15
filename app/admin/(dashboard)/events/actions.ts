@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { unstable_rethrow } from "next/navigation";
 import { requireEditor } from "@/lib/admin-auth";
-import { forWedding, type WeddingScope } from "@/lib/data/scope";
+import { forWedding } from "@/lib/data/scope";
 import * as events from "@/lib/data/events";
 import { EventValidationError } from "@/lib/data/events";
 import type { DeletionImpact } from "@/lib/data/event-rules";
@@ -46,64 +46,11 @@ function readableError(error: unknown): string {
   return "Something went wrong. Nothing was changed.";
 }
 
-async function householdIds(scope: WeddingScope): Promise<string[]> {
-  const { data, error } = await scope.db
-    .from("households")
-    .select("id")
-    .eq("wedding_id", scope.weddingId);
-  if (error) throw new Error(error.message);
-  const rows: Array<{ id: string }> = data ?? [];
-  return rows.map((h) => h.id);
-}
-
-/**
- * Who this event is for, as a standing rule rather than a snapshot.
- *
- * `visibility` used to be inert, so narrowing it as a side effect of un-ticking
- * one household was harmless bookkeeping. Migration 0008 gave it teeth: it now
- * decides whether newly imported households are auto-invited. Un-inviting Aunt
- * Sue from the ceremony and "stop adding future guests to the ceremony" are
- * different intentions, and inferring the second from the first silently
- * converted a whole-guest-list event into a curated one — after which every
- * import left people out of their own ceremony.
- *
- * So it is a choice she makes, in both directions, and nothing else moves it.
- * `setInvites` is only replayed when the rule *becomes* "everyone"; re-saving
- * an event that was already "everyone" leaves the tick list alone, so an
- * exception she made by hand survives an unrelated edit to the venue.
- */
 export async function setEventScope(eventId: string, everyone: boolean): Promise<ActionResult> {
   try {
     const admin = await requireEditor();
     const scope = forWedding(admin.weddingId);
-    const event = await events.get(scope, eventId);
-
-    // Idempotent by design: clicking the chip that is already chosen changes
-    // nothing. The invite replay lives *inside* this guard — replaying it on a
-    // re-click of "Everyone" would silently re-invite every household she has
-    // un-ticked by hand, the exact exception the banner tells her survives.
-    if ((event.visibility === "all") !== everyone) {
-      await events.update(
-        scope,
-        eventId,
-        {
-          name: event.name,
-          startsAt: event.starts_at,
-          endsAt: event.ends_at,
-          venueName: event.venue_name,
-          venueAddress: event.venue_address,
-          dressCode: event.dress_code,
-          visibility: everyone ? "all" : "invited_only",
-          rsvpEnabled: event.rsvp_enabled,
-        },
-        admin.userId,
-      );
-
-      if (everyone) {
-        await events.setInvites(scope, eventId, await householdIds(scope), admin.userId);
-      }
-    }
-
+    await events.save(scope, eventId, everyone ? "all" : "invited_only", null, admin.userId);
     revalidatePath("/admin/events");
     revalidatePath("/admin/guests");
     return { ok: true };
@@ -113,11 +60,7 @@ export async function setEventScope(eventId: string, everyone: boolean): Promise
   }
 }
 
-/**
- * Add or edit. `update()` replaces the whole row rather than patching it, so
- * the form posts every field — including `endsAt`, which has no input and
- * rides along hidden so that editing a name cannot blank an end time.
- */
+/** Full edits carry the revision that the editor opened. */
 export async function saveEvent(
   eventId: string | null,
   _prev: EventFormState,
@@ -127,11 +70,12 @@ export async function saveEvent(
     const admin = await requireEditor();
     const scope = forWedding(admin.weddingId);
 
-    const { data: wedding } = await scope.db
+    const { data: wedding, error } = await scope.db
       .from("weddings")
       .select("timezone")
       .eq("id", scope.weddingId)
       .single();
+    if (error) throw new Error("Could not load the event time zone.");
     const timeZone: string = wedding?.timezone ?? "America/Los_Angeles";
 
     const name = String(formData.get("name") ?? "").trim();
@@ -151,6 +95,9 @@ export async function saveEvent(
     }
 
     const startsAt = toInstant(date, time, timeZone);
+    if (date && !startsAt) {
+      return { ok: false, fieldErrors: { when: "Check the event date and time." } };
+    }
 
     // `ends_at` has no input — it rides along hidden so an edit can't blank it.
     // Nothing in this admin can set or show it, so if she moves the start past
@@ -172,31 +119,21 @@ export async function saveEvent(
       venueName: String(formData.get("venueName") ?? ""),
       venueAddress: String(formData.get("venueAddress") ?? ""),
       dressCode: String(formData.get("dressCode") ?? ""),
-      visibility: everyone ? ("all" as const) : ("invited_only" as const),
       rsvpEnabled,
     };
 
-    const wasEveryone =
-      eventId === null ? false : (await events.get(scope, eventId)).visibility === "all";
-
-    const saved =
-      eventId === null
-        ? await events.create(scope, input, admin.userId)
-        : await events.update(scope, eventId, input, admin.userId);
-
-    // Only when "everyone" is newly true. Replaying it on every save would undo
-    // any exception she has ticked off by hand since — un-ticking a household
-    // no longer narrows the rule, so an "everyone" event can carry one.
-    if (everyone && (eventId === null || !wasEveryone)) {
-      await events.setInvites(scope, saved.id, await householdIds(scope), admin.userId);
-    }
+    const revision = formData.get("revision");
+    const saved = await events.save(scope, eventId, everyone ? "all" : "invited_only", {
+      fields: input,
+      revision: revision === null ? null : Number(revision),
+    }, admin.userId);
 
     revalidatePath("/admin/events");
     revalidatePath("/admin/guests");
     return {
       ok: true,
       savedEventId: saved.id,
-      openInvites: !everyone && (eventId === null || wasEveryone),
+      openInvites: saved.openInvites,
     };
   } catch (error) {
     unstable_rethrow(error);
@@ -233,23 +170,12 @@ export async function deletionCost(
  * rendered still forces the guard instead of slipping through a confirmation
  * that was armed while the event looked empty.
  */
-export async function deleteEvent(eventId: string, typedName: string): Promise<ActionResult> {
+export async function deleteEvent(eventId: string, typedName: string, review: DeletionImpact): Promise<ActionResult> {
   try {
     const admin = await requireEditor();
     const scope = forWedding(admin.weddingId);
 
-    const event = await events.get(scope, eventId);
-    const impact = await events.impactOf(scope, eventId);
-    const guarded = impact.replied > 0 || impact.mealsChosen > 0;
-
-    if (guarded && typedName.trim() !== event.name.trim()) {
-      return {
-        ok: false,
-        message: `Someone has replied to ${event.name} since this page loaded. Reload to see what deleting it would remove.`,
-      };
-    }
-
-    await events.remove(scope, eventId, admin.userId);
+    await events.remove(scope, eventId, typedName, admin.userId, review);
     revalidatePath("/admin/events");
     revalidatePath("/admin/guests");
     return { ok: true };

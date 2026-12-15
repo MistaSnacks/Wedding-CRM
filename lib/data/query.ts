@@ -12,9 +12,3 @@ export async function readAll<T>(
     if (!data || data.length < pageSize) return rows;
   }
 }
-
-export function requireData<T>(result: { data: T | null; error: { message: string } | null }, operation: string): T {
-  if (result.error) throw new Error(`${operation}: ${result.error.message}`);
-  if (result.data === null) throw new Error(`${operation}: no data returned`);
-  return result.data;
-}

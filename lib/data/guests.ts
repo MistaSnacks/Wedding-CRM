@@ -22,50 +22,21 @@ export async function create(
     lastName: string;
     ageType?: AgeType;
     relationship?: string;
-    origin?: "named" | "plus_one";
+    operationId?: string;
   },
   actorId?: string,
 ): Promise<GuestRow> {
-  const { data, error } = await scope.db
-    .from("guests")
-    .insert({
-      wedding_id: scope.weddingId,
-      household_id: g.householdId,
-      first_name: g.firstName.trim(),
-      last_name: g.lastName.trim(),
-      age_type: g.ageType ?? "adult",
-      relationship: g.relationship ?? null,
-      origin: g.origin ?? "named",
-    })
-    .select()
-    .single();
-  if (error) throw new Error(error.message);
-
-  // pending response rows for every invited event
-  const { data: invites } = await scope.db
-    .from("household_event_invites")
-    .select("event_id")
-    .eq("wedding_id", scope.weddingId)
-    .eq("household_id", g.householdId);
-  if (invites?.length) {
-    await scope.db.from("guest_event_responses").insert(
-      invites.map((i: { event_id: string }) => ({
-        guest_id: data.id,
-        event_id: i.event_id,
-        wedding_id: scope.weddingId,
-      })),
-    );
-  }
-
-  invalidateMetrics(scope);
-  await activity.log(scope, {
-    householdId: g.householdId,
-    guestId: data.id,
-    actorType: "admin",
-    actorId,
-    action: "guest.added",
-    payload: { name: `${g.firstName} ${g.lastName}` },
+  // The RPC locks the household, raises its cap and records the addition.
+  // The RSVP trigger creates pending replies for each invitation.
+  const { operationId, ...record } = g;
+  const { data, error } = await scope.db.rpc("create_guest_atomic", {
+    p_wedding_id: scope.weddingId,
+    p_input: record,
+    p_actor_id: actorId ?? null,
+    p_operation_id: operationId ?? crypto.randomUUID(),
   });
+  if (error) throw new Error(error.message);
+  invalidateMetrics(scope);
   return data as GuestRow;
 }
 
@@ -80,49 +51,12 @@ export async function countNamed(scope: WeddingScope, householdId: string): Prom
   return count ?? 0;
 }
 
-export async function update(
-  scope: WeddingScope,
-  id: string,
-  patch: Partial<
-    Pick<
-      GuestRow,
-      | "first_name"
-      | "last_name"
-      | "relationship"
-      | "age_type"
-      | "is_vip"
-      | "dietary_restrictions"
-      | "allergies"
-      | "accessibility_needs"
-      | "internal_notes"
-    >
-  > & { hotel_info?: Record<string, unknown> },
-  actorId?: string,
-): Promise<void> {
-  const { data, error } = await scope.db
-    .from("guests")
-    .update({ ...patch, updated_at: new Date().toISOString() })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id)
-    .select("household_id")
-    .single();
-  if (error) throw new Error(error.message);
-  invalidateMetrics(scope);
-  await activity.log(scope, {
-    householdId: data.household_id,
-    guestId: id,
-    actorType: "admin",
-    actorId,
-    action: "guest.updated",
-    payload: { fields: Object.keys(patch) },
-  });
-}
-
-export async function remove(scope: WeddingScope, id: string, actorId?: string): Promise<void> {
+export async function remove(scope: WeddingScope, householdId: string, id: string, actorId?: string): Promise<void> {
   const { data, error } = await scope.db
     .from("guests")
     .delete()
     .eq("wedding_id", scope.weddingId)
+    .eq("household_id", householdId)
     .eq("id", id)
     .select("household_id, first_name, last_name")
     .single();

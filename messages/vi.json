@@ -19,6 +19,10 @@
     }
   },
   "flow": {
+    "loadFailed": "Không tải được thiệp mời. Vui lòng thử lại.",
+    "reload": "Tải lại thiệp mời",
+    "backToSearch": "Quay lại tìm thiệp mời",
+    "previousMeal": "Bạn đã chọn · {meal} (không còn trong thực đơn)",
     "welcome": "CHÀO MỪNG",
     "invitedTo": "Bạn được mời tham dự {events}.",
     "deadline": "Vui lòng phản hồi cho từng khách trước ngày {date}.",
@@ -49,7 +53,7 @@
     "reviewDeclining": "Không tham dự",
     "reviewNoMeal": "Chưa chọn món",
     "submit": "Gửi phản hồi",
-    "autosave": "Tiến trình của bạn được lưu tự động",
+    "saveOnSend": "Câu trả lời sẽ được lưu khi bạn gửi phản hồi. Nếu tải lại trang, bạn sẽ mất các thay đổi chưa gửi.",
     "confirmedTitle": "Cảm ơn bạn!",
     "confirmedBody": "Chúng tôi đã nhận được phản hồi của bạn. Rất mong được chung vui cùng bạn!",
     "confirmedEdit": "Bạn có thể quay lại trang này để thay đổi cho đến ngày {date}.",
@@ -60,6 +64,8 @@
     "more": "+{count} nữa",
     "wrongTable": "Sai bàn? Cho chúng tôi biết",
     "errors": {
+      "rsvp_changed": "Thiệp mời vừa được cập nhật. Những thay đổi mới nhất của bạn chưa được lưu. Hãy kiểm tra lựa chọn của bạn rồi tải lại thiệp mời.",
+      "invitation_unavailable": "Thiệp mời còn thiếu tên khách hoặc sự kiện nên bạn chưa thể phản hồi. Vui lòng liên hệ Juliet và Juan để cập nhật thiệp mời.",
       "no_plus_one_slot": "Thiệp mời của bạn không còn chỗ cho khách khác. Nếu có gì chưa đúng, hãy dùng liên kết gốc hoặc liên hệ Juliet & Juan.",
       "over_party_size": "Số khách vượt quá thiệp mời của bạn. Vui lòng kiểm tra lại nhóm của bạn.",
       "unknown_guest": "Có gì đó không khớp với thiệp mời. Vui lòng tải lại trang và thử lại.",

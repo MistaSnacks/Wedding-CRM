@@ -1,0 +1,17 @@
+# Keep local credentials, email previews, and build artifacts out of uploads.
+.env*
+.emails/
+*.tsbuildinfo
+coverage/
+.next/
+node_modules/
+
+# Source archives and non-runtime tools. Keep all public/ venue and film files.
+/assets/blender/
+/research/
+/docs/
+/scripts/
+/supabase/
+/GOAL.md
+/.claude/
+/.superpowers/

@@ -1,4 +1,5 @@
 import type { WeddingScope } from "./scope";
+import { readAll } from "./query";
 import type { ImportContext, MailingAddress } from "@/lib/csv";
 import * as activity from "./activity";
 import { invalidateCache } from "@/lib/limiter";
@@ -41,78 +42,72 @@ export type ImportHouseholdInput = {
   }>;
 };
 
-/** Shared by both import server actions so validate and commit see the same context. */
+/** Keep both the lookup and its order stable from preview to commit. */
 export async function loadImportContext(scope: WeddingScope): Promise<ImportContext> {
-  const [{ data: events }, { data: meals }] = await Promise.all([
-    scope.db.from("events").select("id, name").eq("wedding_id", scope.weddingId).order("sort_order"),
-    scope.db.from("meal_options").select("id, name").eq("wedding_id", scope.weddingId).order("sort_order"),
+  const [events, mealOptions] = await Promise.all([
+    readAll<ImportContext["events"][number]>(() => scope.db.from("events")
+      .select("id, name, visibility").eq("wedding_id", scope.weddingId)
+      .order("sort_order").order("id")),
+    readAll<ImportContext["mealOptions"][number]>(() => scope.db.from("meal_options")
+      .select("id, name, event_id").eq("wedding_id", scope.weddingId).eq("is_active", true)
+      .order("sort_order").order("id")),
   ]);
-  return { events: events ?? [], mealOptions: meals ?? [] };
+  return { events, mealOptions };
 }
 
-export async function createRun(
-  scope: WeddingScope,
-  filename: string,
-  status: "pending" | "validated" = "pending",
-  stats?: unknown,
-): Promise<{ id: string }> {
-  const { data, error } = await scope.db
-    .from("imports")
-    .insert({ wedding_id: scope.weddingId, filename, status, stats: stats ?? null })
-    .select("id")
-    .single();
-  if (error) throw new Error(error.message);
-  return { id: data.id };
-}
+type ImportCounts = { households: number; guests: number };
 
-export async function finishRun(
-  scope: WeddingScope,
-  id: string,
-  status: "validated" | "committed" | "failed",
-  stats?: unknown,
-  errorReport?: unknown,
-): Promise<void> {
-  await scope.db
-    .from("imports")
-    .update({ status, stats: stats ?? null, error_report: errorReport ?? null })
-    .eq("wedding_id", scope.weddingId)
-    .eq("id", id);
-}
-
-/**
- * Commits validated households through the `import_households` Postgres
- * function so the whole import runs as a single transaction — a failure
- * partway through rolls back every insert, leaving no partial households,
- * guests, invites, or live invite codes behind.
- */
+/** PostgreSQL claims a validated run atomically and only permits one
+ * committed run per wedding and fingerprint, even across tabs. */
 export async function commitHouseholds(
   scope: WeddingScope,
-  runId: string,
+  filename: string,
+  fingerprint: string,
   inputs: ImportHouseholdInput[],
-  actorId?: string,
-): Promise<{ households: number; guests: number }> {
-  const payload = inputs.map((input) => ({
-    ...input,
-    inviteCode: newInviteCode(),
-    accessToken: newAccessToken(),
-  }));
+  actorId: string,
+): Promise<(ImportCounts & { replayed: boolean }) | null> {
+  const { data: run, error: insertError } = await scope.db
+    .from("imports")
+    .insert({
+      wedding_id: scope.weddingId,
+      filename,
+      status: "validated",
+      source_fingerprint: fingerprint,
+      actor_id: actorId,
+      stats: { households: inputs.length, guests: inputs.reduce((n, h) => n + h.guests.length, 0) },
+    })
+    .select("id")
+    .single();
+  if (insertError) throw new Error(insertError.message);
 
   const { data, error } = await scope.db.rpc("import_households", {
     p_wedding_id: scope.weddingId,
-    p_run_id: runId,
-    p_households: payload,
+    p_run_id: run.id,
+    p_households: inputs.map((h) => ({ ...h, inviteCode: newInviteCode(), accessToken: newAccessToken() })),
   });
-  if (error) throw new Error(error.message);
+  if (error) {
+    // A lost response can arrive after the transaction succeeded. Never
+    // demote that run or erase its stats. Also recover concurrent retries.
+    const failed = await scope.db.from("imports")
+      .update({ status: "failed", error_report: { message: error.message } })
+      .eq("wedding_id", scope.weddingId).eq("id", run.id).eq("status", "validated");
+    if (failed.error) throw new Error(failed.error.message);
+    const prior = await scope.db.from("imports").select("stats")
+      .eq("wedding_id", scope.weddingId).eq("source_fingerprint", fingerprint)
+      .eq("status", "committed").maybeSingle();
+    if (prior.error) throw new Error(prior.error.message);
+    if (!prior.data) return null;
+    invalidateCache(`metrics:${scope.weddingId}`);
+    return { ...(prior.data.stats as ImportCounts), replayed: true };
+  }
 
-  const result = data as { households: number; guests: number };
-  // An import is the largest single change to the guest list there is; the
-  // Overview must not spend the next minute reporting the pre-import counts.
+  const result = data as ImportCounts;
   invalidateCache(`metrics:${scope.weddingId}`);
   await activity.log(scope, {
     actorType: "admin",
     actorId,
     action: "import.completed",
-    payload: { runId, ...result },
+    payload: { runId: run.id, ...result },
   });
-  return result;
+  return { ...result, replayed: false };
 }

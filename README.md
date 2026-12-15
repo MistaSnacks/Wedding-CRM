@@ -1,68 +1,57 @@
-# Guest CRM & RSVP Platform
+# Guest CRM and RSVP
 
-Wedding guest management CRM + guest RSVP experience (EN/ES/VI). Standalone Next.js app; tenant-ready core (every table scoped by `wedding_id`) for a future multi-tenant SaaS.
+The public site accepts RSVPs in English, Spanish and Vietnamese. The admin site manages invitations, events, seating and the wedding budget.
 
-Spec: `Juliet Wedding/docs/superpowers/specs/2026-07-02-guest-crm-platform-design.md` · Mockups: Paper file "Wedding Guest CRM".
+## Local setup
 
-## Stack
+1. Use Node.js 22.14 or later in the 22.x series.
+2. Run `npm ci` with the lockfile.
+3. Run `npm test` to check the code and migrations without a live database.
+4. Copy `.env.example` to `.env.local` if you do not already have local settings.
+5. Start a local Supabase project with `supabase start` and a compatible container runtime.
+6. Copy the local Supabase URL and keys into `.env.local`.
+7. Generate `SESSION_SECRET` with `openssl rand -hex 32`.
+8. Run `npm run dev`.
+9. Open `http://localhost:3006/rsvp`. Use the fixture email `jane.test@example.com` to test the guest flow.
 
-Next.js (App Router, TS) · Tailwind v4 · Framer Motion · next-intl · Supabase (Postgres/Auth) · Resend · @dnd-kit · zod · jose · papaparse · xlsx · Vitest. Fonts: Cormorant Garamond + Montserrat.
+The migrations include fixtures in `0002_seed.sql`. Later migrations update the fixtures. A second seed would insert duplicate primary keys.
 
-## Setup
+For admin access, create a test user in local Supabase Auth. Replace the placeholder in this local SQL command.
 
-1. `npm install`
-2. Copy `.env.example` → `.env.local` and fill in (see table below).
-3. Supabase: create a project, then
-   ```bash
-   supabase link --project-ref <ref>
-   supabase db push            # applies supabase/migrations/0001_init.sql
-   psql "$DATABASE_URL" -f supabase/seed.sql   # seed wedding + fixture households
-   ```
-4. Create admin users: invite Juliet's/Camren's emails in Supabase Auth, then
-   ```sql
-   insert into wedding_members (user_id, wedding_id, role)
-   values ('<auth-user-uuid>', '11111111-1111-1111-1111-111111111111', 'owner');
-   ```
-5. `npm run dev` → guest flow at `/rsvp` (fixture codes `TEST-AAA1/2/3`), admin at `/admin`.
+```sql
+insert into wedding_members (user_id, wedding_id, role)
+values ('<auth-user-uuid>', '11111111-1111-1111-1111-111111111111', 'owner');
+```
+
+Open `http://localhost:3006/admin`. The development command `npm run dev:login -- you@example.com` prints a one-time sign-in link. It uses the Supabase project in `.env.local`.
 
 ## Environment
 
-| Var | Required | Notes |
-|---|---|---|
-| `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` | yes | Supabase project |
-| `SUPABASE_SERVICE_ROLE_KEY` | yes | server-only; data layer |
-| `SESSION_SECRET` | yes | `openssl rand -hex 32`; signs guest session cookies |
-| `RESEND_API_KEY` | no (dev) | without it, emails write to `.emails/*.html` |
-| `RESEND_WEBHOOK_SECRET` | no | set after creating the webhook endpoint in Resend |
-| `RESEND_FROM` | no | verified sender, e.g. `Juliet & Juan <rsvp@mail.julietandjuan.com>` |
-| `UPSTASH_REDIS_REST_URL` / `_TOKEN` | no | memory rate-limiter/cache used when absent |
-| `NEXT_PUBLIC_APP_URL` | yes | used in magic links/emails |
+| Variable | Purpose |
+| --- | --- |
+| `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Public Supabase connection |
+| `SUPABASE_SERVICE_ROLE_KEY` | Server only. The service client bypasses row policies. |
+| `SESSION_SECRET` | Signs the guest session |
+| `NEXT_PUBLIC_APP_URL` | Base URL for links. Defaults to `http://localhost:3006`. |
+| `RESEND_API_KEY`, `RESEND_FROM`, `RESEND_REPLY_TO` | Configure production email. Without an API key, local development writes previews to `.emails/`. |
+| `RESEND_WEBHOOK_SECRET` | Verifies delivery events at `/api/webhooks/resend` |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Optional shared rate limits. Otherwise production calls PostgreSQL `consume_rate_limit`. |
+| `CRON_SECRET` | Separate secret for the Monday sync at 15:00 UTC |
+| `GOOGLE_SERVICE_ACCOUNT_EMAIL`, `GOOGLE_PRIVATE_KEY`, `SAVE_THE_DATE_SHEET_ID`, `SAVE_THE_DATE_RANGE` | Optional Google Sheets sync. The route skips a sync without credentials. |
 
-## Deploy (Vercel)
+## Build and deploy
 
-```bash
-vercel link          # create project
-vercel env add ...   # each var above, production
-vercel --prod
-```
-Then in Resend: add webhook `https://<domain>/api/webhooks/resend` (events: sent, delivered, opened, bounced, complained) and set `RESEND_WEBHOOK_SECRET`.
+1. Run `npm test`.
+2. Run `npm run build`. The font loader needs access to Google Fonts.
+3. Compare the target database migration history with `supabase/migrations/`.
+4. Test missing migrations in a disposable project first. The initial migrations include fixed test tokens and addresses.
+5. Apply the verified migrations before the application release. Production access checks depend on `consume_rate_limit`.
+6. Configure the production environment in Vercel.
+7. Verify the Supabase Auth redirect URL for `/admin/auth/callback`.
+8. Configure Resend to send delivery events to `/api/webhooks/resend`.
 
-## Architecture notes
+The public flow opens a household after a name or email search and confirmation. Treat a direct RSVP link as private.
 
-- **Data layer** (`lib/data/*`): every function takes a `WeddingScope`; nothing queries without a `wedding_id`. RLS policies are the backstop.
-- **Invitation rules** (`lib/domain/invitation-rules.ts`): pure, unit-tested; the server validates every submission. Rules are two numbers per household: `max_party_size`, `plus_one_slots`.
-- **Guest access**: magic link (`/rsvp/h/<token>`) · invite code · verified name+email lookup (emails a link; never opens directly). Rate-limited; sessions are signed JWT cookies.
-- **RSVP writes** go through the `submit_rsvp` Postgres function (atomic, activity-logged, status recomputed).
-- **Emails**: localized (EN/ES/VI) via `lib/email/strings.ts`; dev fallback writes HTML files.
-- **Seating**: dnd-kit canvas; "Visible to guests" toggle per event reveals each guest's table on their RSVP page.
+See [performance and setup checks](docs/audit/performance.md) for measurements and remaining risks.
 
-## Tests
-
-`npm test` — invitation rules (16), CSV import validation (5), rate limiter/cache (4), guest sessions (3).
-
-## TODO (post-launch)
-
-- Playwright e2e golden path (needs a live DB)
-- Upstash Redis in prod (`UPSTASH_*` vars — zero code changes)
-- Verified sending domain in Resend + DNS records
-- Point rsvp.julietandjuan.com at the Vercel project when client approves
+See the [audit and release checklist](docs/audit/README.md) before the next deployment. The [interactive state map](docs/ste-map/states.html) opens from disk.

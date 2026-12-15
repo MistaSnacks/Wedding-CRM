@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useMemo, useState } from "react";
+import { useActionState, useState } from "react";
 import { centsToInputValue, formatMoney, tryParseMoney } from "@/lib/format/money";
 import { DEFAULT_ALLOCATION } from "@/lib/data/budget-rules";
 import {
@@ -26,17 +26,8 @@ import {
  * exactly) and enforces the mandatory contingency. Client arithmetic that ends
  * up in the database is client arithmetic nobody can test.
  *
- * Two deliberate departures from the drafted spec, both to avoid writing a bug
- * into data this component cannot fix:
- *
- * - **Category names are text, not inputs.** `seedAllocation` matches existing
- *   categories by name; renaming one here would create a second category and
- *   leave the original holding its old target, double-counting the allocation.
- *   Renaming belongs where the categories live.
- * - **No remove button.** A removed row is simply absent from the plan, which
- *   leaves its stored target untouched rather than cleared — the opposite of
- *   what removing it looks like. A row set to 0% says "nothing set aside here",
- *   which is a claim the page can render honestly.
+ * Each existing category keeps its id, name and previous target until save.
+ * A 0% row clears a target. The server requires the full set of categories.
  */
 export type SetupCategory = {
   id: string;
@@ -156,27 +147,31 @@ function seedRows(categories: SetupCategory[]): Row[] {
   return rows;
 }
 
-export function BudgetSetup({
+export function BudgetSetup(props: BudgetSetupProps) {
+  // Revalidation must reset the drafts and their comparison values together.
+  const key = JSON.stringify([props.totalCents, props.categories]);
+  return <BudgetSetupForm key={key} {...props} />;
+}
+
+function BudgetSetupForm({
   totalCents,
   benchmarkLabel,
   benchmarkTotalCents,
   categories,
   canEdit,
 }: BudgetSetupProps) {
-  const seeded = useMemo(() => seedRows(categories), [categories]);
-
   const [open, setOpen] = useState(totalCents === null);
   const [step, setStep] = useState<1 | 2>(1);
   const [totalDraft, setTotalDraft] = useState(centsToInputValue(totalCents));
-  const [rows, setRows] = useState<Row[]>(seeded);
+  const [rows, setRows] = useState<Row[]>(() => seedRows(categories));
   const [floorNote, setFloorNote] = useState(false);
 
   const [totalState, saveTotal, totalPending] = useActionState<BudgetFormState, FormData>(
-    setBudgetTotal,
+    setBudgetTotal.bind(null, totalCents),
     { ok: true },
   );
   const [seedState, saveSeed, seedPending] = useActionState<BudgetFormState, FormData>(
-    seedTargets,
+    seedTargets.bind(null, totalCents),
     { ok: true },
   );
 
@@ -202,9 +197,11 @@ export function BudgetSetup({
     setPct(contingency.key, contingency.pct + delta);
   };
 
-  const slices = JSON.stringify(
-    rows.map((r) => ({ name: r.name, pct: r.pct, isContingency: r.isContingency })),
-  );
+  const reviewed = new Map(categories.map(c => [c.id, c]));
+  const slices = JSON.stringify(rows.map(({ key, name, pct, isContingency }) => {
+    const category = reviewed.get(key);
+    return { id: category?.id ?? null, previous: category?.targetCents ?? null, name, pct, isContingency };
+  }));
 
   if (!canEdit) return null;
 
@@ -272,7 +269,7 @@ export function BudgetSetup({
                 <input type="hidden" name="total" value={totalDraft} />
                 <button
                   type="submit"
-                  disabled={totalPending}
+                  disabled={totalPending || seedPending}
                   className="rounded-lg border border-[#dddbd0] bg-white px-4 py-2.5 text-[13.5px] font-medium text-ink hover:border-rose hover:text-rose disabled:opacity-60"
                 >
                   Save the total only
@@ -406,7 +403,7 @@ export function BudgetSetup({
               <div>
                 <button
                   type="submit"
-                  disabled={sum !== 100 || totalValueCents === null || seedPending}
+                  disabled={sum !== 100 || totalValueCents === null || seedPending || totalPending}
                   className="rounded-lg bg-olive-deep px-4 py-2.5 text-[13.5px] font-semibold text-cream transition-all duration-200 hover:-translate-y-px hover:bg-rose hover:shadow-[0_8px_18px_rgba(177,117,101,0.35)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0 disabled:hover:bg-olive-deep disabled:hover:shadow-none motion-reduce:transition-none"
                 >
                   Save these targets

@@ -126,16 +126,13 @@ export function ReviewStep({
           role="alert"
           className="mt-6 rounded-xl border border-blush-border bg-blush px-4 py-3 text-[13px] leading-relaxed text-rose-deep"
         >
-          <p className="font-semibold">Nothing was imported.</p>
+          <p className="font-semibold">Check the import.</p>
           {commitErrors.map((e, i) => (
             <p key={i} className="mt-1">
               {e.line > 1 ? `Row ${e.line}: ` : ""}
               {e.message}
             </p>
           ))}
-          <p className="mt-1.5 text-[12.5px] text-[#7d5348]">
-            Your guest list is unchanged. You can fix the file and try again.
-          </p>
         </div>
       )}
 
